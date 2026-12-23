@@ -2,12 +2,15 @@
   "name": "transit-runner",
   "private": true,
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "build": "pnpm --filter @commute/shared build && pnpm --filter @commute/web build && pnpm --filter @commute/server build",
-    "typecheck": "pnpm -r typecheck",
-    "dev:server": "pnpm --filter @commute/server dev",
-    "dev:web": "pnpm --filter @commute/web dev",
-    "start": "node packages/server/dist/main.js"
+    "build": "bun --filter @commute/shared build && bun --filter @commute/web build && bun --filter @commute/server build",
+    "typecheck": "bun --filter '*' typecheck",
+    "dev:server": "bun --filter @commute/server dev",
+    "dev:web": "bun --filter @commute/web dev",
+    "start": "bun packages/server/dist/main.js"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

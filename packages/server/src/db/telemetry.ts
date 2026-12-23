@@ -1,6 +1,6 @@
+import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import type { DelayStat, VehicleAnomaly } from "@commute/shared";
 import { Context, Effect, Layer } from "effect";
 import { AppConfig } from "../config.js";
@@ -47,7 +47,7 @@ export const TelemetryDbLive: Layer.Layer<TelemetryDb, never, AppConfig> = Layer
     const config = yield* AppConfig;
     mkdirSync(config.dataDir, { recursive: true });
     const dbPath = resolve(config.dataDir, "telemetry.db");
-    const db = new DatabaseSync(dbPath);
+    const db = new Database(dbPath);
 
     db.exec(`
       PRAGMA journal_mode = WAL;

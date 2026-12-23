@@ -1,6 +1,6 @@
 # Transit Runner
 
-Real-time multimodal transit router and **Run-O-Meter** for Hungary, built end-to-end with **Effect 4**, **React 19** (`@effect/atom-react`), **Node 24** (`node:sqlite`), and **Nix**.
+Real-time multimodal transit router and **Run-O-Meter** for Hungary, built end-to-end with **Effect 4**, **React 19** (`@effect/atom-react`), **Bun** (`bun:sqlite`), and **Nix**.
 
 ## Capabilities
 
@@ -19,9 +19,9 @@ Real-time multimodal transit router and **Run-O-Meter** for Hungary, built end-t
 
 ```bash
 cp .env.example .env
-pnpm install
-pnpm build
-pnpm start
+bun install
+bun run build
+bun start
 ```
 
 Or build reproducibly with Nix:

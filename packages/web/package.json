@@ -4,10 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "preview": "vite preview"
+    "dev": "bun --bun vite",
+    "build": "bun --bun vite build",
+    "typecheck": "bun --bun tsc -p tsconfig.json --noEmit",
+    "preview": "bun --bun vite preview"
   },
   "dependencies": {
     "@commute/shared": "workspace:*",

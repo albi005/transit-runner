@@ -1,5 +1,4 @@
-import { createServer } from "node:http";
-import { NodeHttpServer, NodeRuntime } from "@effect/platform-node";
+import { BunHttpServer, BunRuntime } from "@effect/platform-bun";
 import { Effect, Layer } from "effect";
 import { HttpRouter } from "effect/http";
 import { AppConfig, AppConfigLive } from "./config.js";
@@ -35,15 +34,12 @@ const HttpServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* AppConfig;
     yield* Effect.logInfo(
-      `Starting Transit Runner on http://${config.host}:${config.port} (BKK key: ${config.bkkApiKey ? "enabled" : "disabled"}, default: ${config.defaultOrigin.shortName} -> ${config.defaultDestination.shortName})`,
+      `Starting Transit Runner (Bun) on http://${config.host}:${config.port} (BKK key: ${config.bkkApiKey ? "enabled" : "disabled"}, default: ${config.defaultOrigin.shortName} -> ${config.defaultDestination.shortName})`,
     );
-    return NodeHttpServer.layer(
-      () => createServer({ requestTimeout: 0, headersTimeout: 60_000 }),
-      {
-        host: config.host,
-        port: config.port,
-      },
-    );
+    return BunHttpServer.layer({
+      hostname: config.host,
+      port: config.port,
+    });
   }),
 );
 
@@ -53,4 +49,4 @@ const ServerLive = HttpRouter.serve(ApiRoutes).pipe(
   Layer.provide(AppConfigLive),
 );
 
-NodeRuntime.runMain(Layer.launch(ServerLive));
+BunRuntime.runMain(Layer.launch(ServerLive));

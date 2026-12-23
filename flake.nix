@@ -1,5 +1,5 @@
 {
-  description = "Real-time multimodal transit router & Run-O-Meter for Hungary (Effect 4 + React 19 + SQLite)";
+  description = "Real-time multimodal transit router & Run-O-Meter for Hungary (Effect 4 + React 19 + Bun + SQLite)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -10,60 +10,97 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      nodejs = pkgs.nodejs_24;
-      pnpm = pkgs.pnpm;
+      bun = pkgs.bun;
 
-      transit-runner = pkgs.stdenv.mkDerivation (finalAttrs: {
-        pname = "transit-runner";
-        version = "2.0.0-${self.shortRev or "dirty"}";
+      src = pkgs.lib.cleanSource ./.;
 
-        src = pkgs.lib.cleanSource ./.;
-
-        pnpmDeps = pkgs.fetchPnpmDeps {
-          inherit (finalAttrs) pname version src;
-          inherit pnpm;
-          fetcherVersion = 4;
-          hash = "sha256-rFeTsK3GKMRWXJhIvbZe0gx05wC9Im34hS19e106qI8=";
-        };
+      bunDeps = pkgs.stdenvNoCC.mkDerivation {
+        pname = "transit-runner-bun-deps";
+        version = "2.0.0";
+        inherit src;
 
         nativeBuildInputs = [
-          nodejs
-          pnpm
-          pkgs.pnpmConfigHook
+          bun
+          pkgs.cacert
+        ];
+
+        dontConfigure = true;
+        dontFixup = true;
+
+        buildPhase = ''
+          export HOME=$TMPDIR
+          export BUN_INSTALL_CACHE_DIR=$TMPDIR/bun-cache
+          bun install --frozen-lockfile --no-progress --ignore-scripts --backend=copyfile
+        '';
+
+        installPhase = ''
+          mkdir -p $out
+          cp -a node_modules $out/
+          for pkg in packages/*; do
+            if [ -d "$pkg/node_modules" ]; then
+              mkdir -p "$out/$pkg"
+              cp -a "$pkg/node_modules" "$out/$pkg/"
+            fi
+          done
+        '';
+
+        outputHashAlgo = "sha256";
+        outputHashMode = "recursive";
+        outputHash = "sha256-azgGwdq9KEKieTYyhXz3ENV9IUufSgbZAMtZ4NzSmUc=";
+      };
+
+      transit-runner = pkgs.stdenv.mkDerivation {
+        pname = "transit-runner";
+        version = "2.0.0-${self.shortRev or "dirty"}";
+        inherit src;
+
+        nativeBuildInputs = [
+          bun
           pkgs.makeWrapper
         ];
 
+        configurePhase = ''
+          runHook preConfigure
+          cp -a ${bunDeps}/node_modules ./node_modules
+          chmod -R u+w ./node_modules
+          for pkg in packages/*; do
+            if [ -d "${bunDeps}/$pkg/node_modules" ]; then
+              cp -a "${bunDeps}/$pkg/node_modules" "$pkg/node_modules"
+              chmod -R u+w "$pkg/node_modules"
+            fi
+          done
+          # Expose bun as node in build PATH so #!/usr/bin/env node scripts run via bun
+          mkdir -p $TMPDIR/bin
+          ln -s ${bun}/bin/bun $TMPDIR/bin/node
+          export PATH="$TMPDIR/bin:$PATH"
+          patchShebangs node_modules packages/*/node_modules
+          runHook postConfigure
+        '';
+
         buildPhase = ''
           runHook preBuild
-          pnpm build
+          export HOME=$TMPDIR
+          bun run build
           runHook postBuild
         '';
 
         installPhase = ''
           runHook preInstall
-          mkdir -p $out/lib/transit-runner $out/bin
+          mkdir -p $out/lib/transit-runner/server $out/lib/transit-runner/web $out/bin
 
-          cp -r package.json pnpm-workspace.yaml node_modules $out/lib/transit-runner/
-          mkdir -p $out/lib/transit-runner/packages/shared \
-                   $out/lib/transit-runner/packages/server \
-                   $out/lib/transit-runner/packages/web
+          cp -r packages/server/dist $out/lib/transit-runner/server/
+          cp -r packages/web/dist $out/lib/transit-runner/web/
 
-          cp -r packages/shared/package.json packages/shared/dist packages/shared/node_modules \
-                $out/lib/transit-runner/packages/shared/
-          cp -r packages/server/package.json packages/server/dist packages/server/node_modules \
-                $out/lib/transit-runner/packages/server/
-          cp -r packages/web/dist $out/lib/transit-runner/packages/web/
-
-          makeWrapper ${nodejs}/bin/node $out/bin/transit-runner \
-            --add-flags "$out/lib/transit-runner/packages/server/dist/main.js" \
-            --set STATIC_DIR "$out/lib/transit-runner/packages/web/dist" \
+          makeWrapper ${bun}/bin/bun $out/bin/transit-runner \
+            --add-flags "$out/lib/transit-runner/server/dist/main.js" \
+            --set STATIC_DIR "$out/lib/transit-runner/web/dist" \
             --set NODE_ENV "production"
 
           runHook postInstall
         '';
 
         meta.mainProgram = "transit-runner";
-      });
+      };
     in
     {
       packages.${system} = {
@@ -73,8 +110,7 @@
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [
-          nodejs
-          pnpm
+          bun
         ];
       };
     };
