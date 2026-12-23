@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+.env
+.env.local
+*.db
+*.db-wal
+*.db-shm
+*.tsbuildinfo
+result
+result-*
+.vite/

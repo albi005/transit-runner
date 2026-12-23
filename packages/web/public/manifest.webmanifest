@@ -1,0 +1,9 @@
+{
+  "name": "Transit Runner",
+  "short_name": "TransitRun",
+  "description": "Real-time multimodal transit router with Run-O-Meter, MOL Bubi bike-share, BKK FUTÁR live precision, MÁV fares, and transfer risk telemetry",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#070B14",
+  "theme_color": "#070B14"
+}
