@@ -1,5 +1,6 @@
 import {
   DEFAULT_USER_PROFILE,
+  type ForkRequest,
   type RoutePlanRequest,
   type RoutePlanResponse,
   extractMavStationCode,
@@ -9,6 +10,7 @@ import {
 } from "@commute/shared";
 import { Context, Effect, Layer, Result } from "effect";
 import { type DelaySampleInput, type LineReliability, TelemetryDb } from "../db/telemetry.js";
+import { fetchBikePolyline } from "../feeds/bike-route.js";
 import { BkkFeed } from "../feeds/bkk.js";
 import { CorridorState, selectRelevantBubiDocks } from "../feeds/corridor-state.js";
 import { EmmaFeed, type RawEmmaItinerary } from "../feeds/emma.js";
@@ -16,9 +18,11 @@ import { MavFeed } from "../feeds/mav.js";
 import type { BkkPrecisionEntry, MavFareInfo, NormalizedTrip } from "../feeds/types.js";
 import { WeatherFeed } from "../feeds/weather.js";
 import { buildHybridCorridorRoutes } from "./engine.js";
+import { compileJourneyGraph } from "./graph.js";
 
 export interface CorridorRouterShape {
   readonly plan: (req: RoutePlanRequest) => Effect.Effect<RoutePlanResponse>;
+  readonly fork: (req: ForkRequest) => Effect.Effect<RoutePlanResponse>;
 }
 
 export class CorridorRouter extends Context.Service<CorridorRouter, CorridorRouterShape>()(
@@ -313,6 +317,48 @@ export const CorridorRouterLive: Layer.Layer<
           getReliability: (line, stopId) => relCache.get(`${line}|${stopId ?? ""}`) ?? null,
         });
 
+        // Enrich any synthesized MOL Bubi legs with real OSRM street cycling polylines (cached in memory!)
+        const bubiPairs = new Map<string, { fromLat: number; fromLon: number; toLat: number; toLon: number }>();
+        for (const it of out.itineraries) {
+          for (const leg of it.legs) {
+            if (leg.mode === "BIKE_SHARE" && !leg.geometry) {
+              const k = `${leg.fromLat.toFixed(4)},${leg.fromLon.toFixed(4)}->${leg.toLat.toFixed(4)},${leg.toLon.toFixed(4)}`;
+              bubiPairs.set(k, {
+                fromLat: leg.fromLat,
+                fromLon: leg.fromLon,
+                toLat: leg.toLat,
+                toLon: leg.toLon,
+              });
+            }
+          }
+        }
+        const bikePolys = new Map<string, string | null>();
+        if (bubiPairs.size > 0) {
+          const entries = [...bubiPairs.entries()];
+          const polys = yield* Effect.all(
+            entries.map(([, p]) => fetchBikePolyline(p.fromLat, p.fromLon, p.toLat, p.toLon)),
+            { concurrency: 4 },
+          );
+          entries.forEach(([k], idx) => bikePolys.set(k, polys[idx] ?? null));
+        }
+
+        const itinerariesWithPolys = out.itineraries.map((it) => ({
+          ...it,
+          legs: it.legs.map((leg) => {
+            if (leg.mode !== "BIKE_SHARE" || leg.geometry) return leg;
+            const k = `${leg.fromLat.toFixed(4)},${leg.fromLon.toFixed(4)}->${leg.toLat.toFixed(4)},${leg.toLon.toFixed(4)}`;
+            return { ...leg, geometry: bikePolys.get(k) ?? null };
+          }),
+        }));
+
+        const graph = compileJourneyGraph({
+          origin: req.origin,
+          destination: req.destination,
+          itineraries: itinerariesWithPolys,
+          bubiStations: snap.bubiStations,
+          generatedAtMs: nowMs,
+        });
+
         const computeMs = Math.round((performance.now() - startedMs) * 10) / 10;
         const bubiDocks = selectRelevantBubiDocks(snap.bubiStations, req.origin, req.destination);
 
@@ -321,7 +367,8 @@ export const CorridorRouterLive: Layer.Layer<
           destination: req.destination,
           mode: req.mode,
           generatedAtMs: nowMs,
-          itineraries: out.itineraries,
+          itineraries: itinerariesWithPolys,
+          graph,
           weather: currentWeather,
           bubiDocks,
           alerts: [...snap.bkkAlerts, ...snap.emmaAlerts],
@@ -337,6 +384,30 @@ export const CorridorRouterLive: Layer.Layer<
         };
       });
 
-    return { plan };
+    const fork: CorridorRouterShape["fork"] = (req) => {
+      const nowMs = Date.now();
+      const targetMs = req.departAfterMs ?? nowMs;
+      const isLiveFork = Math.abs(targetMs - nowMs) < 90_000;
+      const localIso = isLiveFork
+        ? null
+        : `${formatBudapestYmd(targetMs)}T${new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Europe/Budapest",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hour12: false,
+          }).format(new Date(targetMs))}`;
+
+      return plan({
+        origin: req.fromPlace,
+        destination: req.destination,
+        mode: isLiveFork ? "live" : "depart",
+        targetTimeIso: localIso,
+        gps: req.gps ?? null,
+        profile: req.profile,
+      });
+    };
+
+    return { plan, fork };
   }),
 );

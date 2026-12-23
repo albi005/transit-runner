@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
 
 @layer base {
   html {
@@ -13,12 +14,10 @@
   }
 }
 
-/* Custom sleek range slider for Runner Profile */
 input[type="range"] {
   accent-color: #10b981;
 }
 
-/* Subtle scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -29,4 +28,58 @@ input[type="range"] {
 ::-webkit-scrollbar-thumb {
   background: #1e293b;
   border-radius: 9999px;
+}
+
+/* Dark sleek MapLibre overrides */
+.maplibregl-ctrl-attrib {
+  background: rgba(7, 11, 20, 0.72) !important;
+  color: #64748b !important;
+  font-size: 10px !important;
+  border-radius: 8px !important;
+}
+.maplibregl-ctrl-attrib a {
+  color: #94a3b8 !important;
+}
+.maplibregl-ctrl-group {
+  background: rgba(15, 23, 42, 0.9) !important;
+  border: 1px solid rgba(51, 65, 85, 0.7) !important;
+  border-radius: 10px !important;
+  overflow: hidden;
+}
+.maplibregl-ctrl-group button {
+  background: transparent !important;
+  border-color: rgba(51, 65, 85, 0.5) !important;
+}
+.maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+  filter: invert(0.85);
+}
+.maplibregl-popup-content {
+  background: #0f172a !important;
+  color: #f1f5f9 !important;
+  border: 1px solid #334155 !important;
+  border-radius: 12px !important;
+  padding: 8px 10px !important;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65) !important;
+}
+.maplibregl-popup-tip {
+  border-top-color: #0f172a !important;
+}
+
+@keyframes gpsPulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.9;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.gps-pulse-ring {
+  animation: gpsPulse 2s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
 }

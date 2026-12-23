@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
-import { RoutePlanRequestSchema } from "@commute/shared";
+import { ForkRequestSchema, RoutePlanRequestSchema } from "@commute/shared";
 import { Effect, Layer, Result, Stream } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppConfig } from "./config.js";
@@ -132,6 +132,27 @@ export const ApiRoutes = Layer.mergeAll(
       }
       const plan = yield* router.plan(parsed.success);
       return HttpServerResponse.jsonUnsafe(plan, {
+        headers: { "cache-control": "no-store" },
+      });
+    }),
+  ),
+
+  HttpRouter.add(
+    "POST",
+    "/api/fork",
+    Effect.gen(function* () {
+      const router = yield* CorridorRouter;
+      const parsed = yield* HttpServerRequest.schemaBodyJson(ForkRequestSchema).pipe(
+        Effect.result,
+      );
+      if (Result.isFailure(parsed)) {
+        return HttpServerResponse.jsonUnsafe(
+          { error: "Invalid fork request", detail: String(parsed.failure) },
+          { status: 400 },
+        );
+      }
+      const forked = yield* router.fork(parsed.success);
+      return HttpServerResponse.jsonUnsafe(forked, {
         headers: { "cache-control": "no-store" },
       });
     }),

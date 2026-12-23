@@ -420,6 +420,9 @@ export const EmmaFeedLive: Layer.Layer<EmmaFeed> = Layer.succeed(EmmaFeed, {
                 tripShortName
                 tripHeadsign
               }
+              legGeometry {
+                points
+              }
             }
           }
         }
@@ -465,6 +468,9 @@ export const EmmaFeedLive: Layer.Layer<EmmaFeed> = Layer.succeed(EmmaFeed, {
           gtfsId?: string | null;
           tripShortName?: string | null;
           tripHeadsign?: string | null;
+        } | null;
+        legGeometry?: {
+          points?: string | null;
         } | null;
       }
 
@@ -532,6 +538,7 @@ export const EmmaFeedLive: Layer.Layer<EmmaFeed> = Layer.succeed(EmmaFeed, {
             requiredSpeedKmh: null,
             bubi: null,
             liveVehicle: null,
+            geometry: l.legGeometry?.points ?? null,
           };
         });
 

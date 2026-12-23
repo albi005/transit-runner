@@ -46,7 +46,7 @@
 
         outputHashAlgo = "sha256";
         outputHashMode = "recursive";
-        outputHash = "sha256-azgGwdq9KEKieTYyhXz3ENV9IUufSgbZAMtZ4NzSmUc=";
+        outputHash = "sha256-FE5NlzO3xyKxZPfaZ0Co2x6mKVmmYHB2hk2HhWwYeK4=";
       };
 
       transit-runner = pkgs.stdenv.mkDerivation {

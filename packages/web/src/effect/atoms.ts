@@ -5,25 +5,39 @@ import {
   DEFAULT_USER_PROFILE,
   PUBLIC_LANDMARK_PRESETS,
   PlaceSchema,
-  type CorridorItinerary,
   type CorridorStatusResponse,
   type CorridorStreamEvent,
   type GeoPoint,
-  type PaceAssessment,
+  type JourneyEdge,
+  type JourneyNode,
   type Place,
   type RoutePlanResponse,
   type UserProfile,
-  evaluatePace,
+  type VehicleMarker,
+  estimateUrbanWalkMeters,
   formatBudapestYmd,
+  getModeTransferBaseSec,
+  haversineMeters,
 } from "@commute/shared";
 import { Effect, Layer, Result, Schema } from "effect";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { AppLayer, CommuteApi, OfflineCache, type TelemetryResponse } from "./services.js";
+import {
+  AppLayer,
+  CommuteApi,
+  OfflineCache,
+  type TelemetryResponse,
+  type VehiclesResponse,
+} from "./services.js";
 
-export type RouteFilter = "best" | "fastest" | "bubi" | "no-res" | "least-walk" | "coach";
-export type ActiveTab = "routes" | "radar";
+export type ActiveTab = "canvas" | "radar";
 export type QueryMode = "live" | "depart" | "arrive";
 export type SseConnectionState = "connecting" | "live" | "reconnecting" | "offline";
+
+export interface ActiveForkOrigin {
+  readonly place: Place;
+  readonly label: string;
+  readonly departAfterMs: number | null;
+}
 
 export const appRuntime = Atom.runtime(AppLayer);
 
@@ -106,7 +120,7 @@ const hasLocalPlaceOverride = Boolean(
 );
 
 // ============================================================================
-// Core Place & Control Atoms (Effect 4 Reactivity)
+// Core Place, Control & Forking Atoms (Effect 4 Reactivity)
 // ============================================================================
 const _originState = Atom.make<Place>(
   initialUrlOrigin ?? initialStoredOrigin ?? DEFAULT_ORIGIN_PLACE,
@@ -163,14 +177,23 @@ export const publicPresetsAtom = Atom.make<ReadonlyArray<Place>>(PUBLIC_LANDMARK
 export const queryModeAtom = Atom.make<QueryMode>("live").pipe(Atom.keepAlive);
 export const planDateAtom = Atom.make<string>(formatBudapestYmd(Date.now())).pipe(Atom.keepAlive);
 export const planTimeAtom = Atom.make<string>(defaultBudapestTime()).pipe(Atom.keepAlive);
-export const activeFilterAtom = Atom.make<RouteFilter>("best").pipe(Atom.keepAlive);
-export const activeTabAtom = Atom.make<ActiveTab>("routes").pipe(Atom.keepAlive);
-export const selectedRouteIdAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
-export const expandedRouteIdAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
+export const activeTabAtom = Atom.make<ActiveTab>("canvas").pipe(Atom.keepAlive);
 export const profileOpenAtom = Atom.make<boolean>(false).pipe(Atom.keepAlive);
 export const placePickerSlotAtom = Atom.make<"origin" | "destination" | null>(null).pipe(
   Atom.keepAlive,
 );
+
+// Spatial Map & Forking Cockpit Atoms
+export const chosenEdgeByNodeAtom = Atom.make<Readonly<Record<string, string>>>({}).pipe(
+  Atom.keepAlive,
+);
+export const committedEdgeIdsAtom = Atom.make<ReadonlyArray<string>>([]).pipe(Atom.keepAlive);
+export const hoveredEdgeIdAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
+export const focusedNodeIdAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
+export const activeForkOriginAtom = Atom.make<ActiveForkOrigin | null>(null).pipe(Atom.keepAlive);
+export const mapDropForkModeAtom = Atom.make<boolean>(false).pipe(Atom.keepAlive);
+export const showAllVehiclesAtom = Atom.make<boolean>(false).pipe(Atom.keepAlive);
+export const showBubiOnMapAtom = Atom.make<boolean>(true).pipe(Atom.keepAlive);
 
 const _profileState = Atom.make<UserProfile>(loadInitialProfile()).pipe(Atom.keepAlive);
 export const profileAtom = Atom.writable<UserProfile, UserProfile>(
@@ -194,8 +217,9 @@ export const gpsErrorAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
 export const sseStateAtom = Atom.make<SseConnectionState>("connecting").pipe(Atom.keepAlive);
 export const lastStreamEventAtom = Atom.make<CorridorStreamEvent | null>(null).pipe(Atom.keepAlive);
 export const refreshNonceAtom = Atom.make<number>(0).pipe(Atom.keepAlive);
+export const vehicleNonceAtom = Atom.make<number>(0).pipe(Atom.keepAlive);
 
-// Local 1-second clock atom (purely offline-capable, drives live Run-O-Meter!)
+// Local 1-second clock atom (purely offline-capable!)
 export const nowMsAtom = Atom.readable<number>((get) => {
   const interval = setInterval(() => {
     get.setSelf(Date.now());
@@ -204,7 +228,6 @@ export const nowMsAtom = Atom.readable<number>((get) => {
   return Date.now();
 }).pipe(Atom.keepAlive);
 
-// Hydrate server-configured default places on first visit (when user has no local override)
 export const serverConfigBootstrapAtom = appRuntime
   .atom((get) =>
     Effect.gen(function* () {
@@ -223,7 +246,7 @@ export const serverConfigBootstrapAtom = appRuntime
   .pipe(Atom.keepAlive);
 
 // ============================================================================
-// Effect-Backed Server Data Atoms (with Offline Stale-While-Revalidate Cache!)
+// Server Plan / Fork / Vehicles / Status Effect Atoms
 // ============================================================================
 export const lastGoodPlanAtom = Atom.make<RoutePlanResponse | null>(null).pipe(Atom.keepAlive);
 
@@ -233,7 +256,9 @@ function makePairKey(origin: Place, destination: Place): string {
 
 export const planResultAtom = appRuntime
   .atom((get) => {
-    const origin = get(originAtom);
+    const baseOrigin = get(originAtom);
+    const activeFork = get(activeForkOriginAtom);
+    const effectiveOrigin = activeFork ? activeFork.place : baseOrigin;
     const destination = get(destinationAtom);
     const mode = get(queryModeAtom);
     const planDate = get(planDateAtom);
@@ -245,24 +270,34 @@ export const planResultAtom = appRuntime
     }
 
     const targetTimeIso = mode === "live" ? null : `${planDate}T${planTime}:00`;
-    const pairKey = makePairKey(origin, destination);
+    const pairKey = makePairKey(effectiveOrigin, destination);
 
     return Effect.gen(function* () {
       const api = yield* CommuteApi;
       const cache = yield* OfflineCache;
-      const res = yield* api
-        .plan({
-          origin,
-          destination,
-          mode,
-          targetTimeIso,
-          gps,
-          profile,
-        })
-        .pipe(Effect.result);
+      const res = activeFork
+        ? yield* api
+            .fork({
+              fromPlace: activeFork.place,
+              destination,
+              departAfterMs: activeFork.departAfterMs,
+              gps,
+              profile,
+            })
+            .pipe(Effect.result)
+        : yield* api
+            .plan({
+              origin: effectiveOrigin,
+              destination,
+              mode,
+              targetTimeIso,
+              gps,
+              profile,
+            })
+            .pipe(Effect.result);
 
       if (Result.isSuccess(res)) {
-        if (mode === "live") {
+        if (mode === "live" && !activeFork) {
           cache.saveLastPlan(pairKey, res.success);
         }
         get.set(lastGoodPlanAtom, res.success);
@@ -282,6 +317,18 @@ export const planResultAtom = appRuntime
         fromCache: false as const,
         error: res.failure.message,
       };
+    });
+  })
+  .pipe(Atom.keepAlive);
+
+export const vehiclesResultAtom = appRuntime
+  .atom((get) => {
+    get(vehicleNonceAtom);
+    return Effect.gen(function* () {
+      const api = yield* CommuteApi;
+      const res = yield* api.getVehicles().pipe(Effect.result);
+      if (Result.isSuccess(res)) return res.success;
+      return { updatedAtMs: 0, count: 0, vehicles: [] as ReadonlyArray<VehicleMarker> } satisfies VehiclesResponse;
     });
   })
   .pipe(Atom.keepAlive);
@@ -317,14 +364,6 @@ export const telemetryResultAtom = appRuntime
   })
   .pipe(Atom.keepAlive);
 
-// ============================================================================
-// Derived Pure Client-Side Pace & Ranking Atoms (runs at 1Hz offline!)
-// ============================================================================
-export interface EvaluatedRoute {
-  readonly itinerary: CorridorItinerary;
-  readonly pace: PaceAssessment;
-}
-
 export const currentPlanAtom = Atom.readable<{
   readonly plan: RoutePlanResponse | null;
   readonly isLoading: boolean;
@@ -333,9 +372,6 @@ export const currentPlanAtom = Atom.readable<{
 }>((get) => {
   const res = get(planResultAtom);
   const prevGood = get(lastGoodPlanAtom);
-  const origin = get(originAtom);
-  const destination = get(destinationAtom);
-  const pairKey = makePairKey(origin, destination);
 
   if (AsyncResult.isSuccess(res)) {
     return {
@@ -346,80 +382,431 @@ export const currentPlanAtom = Atom.readable<{
     };
   }
   if (AsyncResult.isInitial(res)) {
-    const fallback =
-      prevGood && makePairKey(prevGood.origin, prevGood.destination) === pairKey ? prevGood : null;
-    return { plan: fallback, isLoading: true, fromCache: Boolean(fallback), error: null };
+    return { plan: prevGood, isLoading: true, fromCache: Boolean(prevGood), error: null };
   }
   return {
-    plan:
-      prevGood && makePairKey(prevGood.origin, prevGood.destination) === pairKey ? prevGood : null,
+    plan: prevGood,
     isLoading: res.waiting,
     fromCache: true,
     error: "Connection error",
   };
 });
 
-export const evaluatedRoutesAtom = Atom.readable<ReadonlyArray<EvaluatedRoute>>((get) => {
+// ============================================================================
+// Live Interactive Decision Graph Evaluation (Recalculates at 1Hz Offline!)
+// ============================================================================
+export type BranchLiveStatus =
+  | "on_demand"
+  | "chill"
+  | "walk"
+  | "brisk"
+  | "run"
+  | "sprint"
+  | "missed"
+  | "planned";
+
+export interface EvaluatedBranch {
+  readonly edge: JourneyEdge;
+  readonly toNode: JourneyNode;
+  readonly isSelected: boolean;
+  readonly isCommitted: boolean;
+  readonly status: BranchLiveStatus;
+  readonly requiredKmh: number | null;
+  readonly countdownSec: number;
+  readonly accessDistanceMeters: number;
+  readonly liveSlackSec: number | null;
+  readonly liveCatchProbability: number | null;
+  readonly effectiveStartMs: number;
+  readonly effectiveEndMs: number;
+  readonly effectiveDestArrivalMs: number;
+  readonly savingsVsWalkMin: number | null;
+}
+
+export interface DecisionStage {
+  readonly index: number;
+  readonly node: JourneyNode;
+  readonly arrivalAtNodeMs: number;
+  readonly incomingEdge: JourneyEdge | null;
+  readonly chosenBranch: EvaluatedBranch | null;
+  readonly isCommitted: boolean;
+  readonly branches: ReadonlyArray<EvaluatedBranch>;
+}
+
+export interface ActiveJourneyModel {
+  readonly stages: ReadonlyArray<DecisionStage>;
+  readonly activeEdgeIds: ReadonlySet<string>;
+  readonly activeNodeIds: ReadonlySet<string>;
+  readonly pathEdges: ReadonlyArray<JourneyEdge>;
+  readonly totalDurationSec: number;
+  readonly finalArrivalMs: number;
+  readonly currentDecisionStage: DecisionStage | null;
+  readonly committedCount: number;
+}
+
+const BOARDING_BUFFER_SEC = 20;
+
+function evaluateBranchAtNode(params: {
+  edge: JourneyEdge;
+  toNode: JourneyNode;
+  isOriginStage: boolean;
+  arrivalAtNodeMs: number;
+  incomingEdge: JourneyEdge | null;
+  nowMs: number;
+  isLive: boolean;
+  gps: GeoPoint | null;
+  originPlace: Place;
+  profile: UserProfile;
+  isSelected: boolean;
+  isCommitted: boolean;
+}): EvaluatedBranch {
+  const {
+    edge,
+    toNode,
+    isOriginStage,
+    arrivalAtNodeMs,
+    incomingEdge,
+    nowMs,
+    isLive,
+    gps,
+    originPlace,
+    profile,
+    isSelected,
+    isCommitted,
+  } = params;
+
+  const firstLeg = edge.legs[0];
+  const primaryLeg = edge.legs.find((l) => l.mode === edge.mode) ?? firstLeg;
+
+  // On-demand branch (MOL Bubi or Direct Walk): leaves whenever you reach this node!
+  if (edge.isOnDemand) {
+    const startMs = isOriginStage && isLive ? nowMs : arrivalAtNodeMs;
+    const endMs = startMs + edge.durationSec * 1000;
+    const destArrMs = toNode.kind === "destination" ? endMs : edge.bestDestArrivalMs;
+    const bikes = primaryLeg?.bubi?.originBikesAvailable ?? null;
+    const liveCatchProbability =
+      edge.mode === "BIKE_SHARE"
+        ? bikes !== null
+          ? bikes >= 5
+            ? 0.98
+            : bikes >= 2
+              ? 0.92
+              : bikes === 1
+                ? 0.78
+                : 0.4
+          : 0.92
+        : 0.99;
+
+    const accessDist =
+      isOriginStage && isLive && gps && firstLeg && haversineMeters(gps.lat, gps.lon, originPlace.lat, originPlace.lon) < 5000
+        ? Math.max(15, estimateUrbanWalkMeters(gps.lat, gps.lon, primaryLeg.fromLat, primaryLeg.fromLon))
+        : Math.max(15, edge.walkMeters);
+
+    return {
+      edge,
+      toNode,
+      isSelected,
+      isCommitted,
+      status: isLive ? "on_demand" : "planned",
+      requiredKmh: null,
+      countdownSec: 0,
+      accessDistanceMeters: accessDist,
+      liveSlackSec: null,
+      liveCatchProbability,
+      effectiveStartMs: startMs,
+      effectiveEndMs: endMs,
+      effectiveDestArrivalMs: destArrMs,
+      savingsVsWalkMin: null,
+    };
+  }
+
+  // Scheduled transit branch at ORIGIN stage -> evaluate live running pace!
+  if (isOriginStage) {
+    const accessWalkLeg = edge.legs[0]?.mode === "WALK" || edge.legs[0]?.mode === "RUN" ? edge.legs[0] : null;
+    const dist =
+      isLive && gps && primaryLeg && haversineMeters(gps.lat, gps.lon, originPlace.lat, originPlace.lon) < 5000
+        ? Math.max(15, estimateUrbanWalkMeters(gps.lat, gps.lon, primaryLeg.fromLat, primaryLeg.fromLon))
+        : Math.max(15, accessWalkLeg?.distanceMeters ?? 50);
+
+    const countdownSec = (edge.boardTimeMs - nowMs) / 1000;
+    if (!isLive) {
+      return {
+        edge,
+        toNode,
+        isSelected,
+        isCommitted,
+        status: "planned",
+        requiredKmh: profile.walkSpeedKmh,
+        countdownSec,
+        accessDistanceMeters: dist,
+        liveSlackSec: null,
+        liveCatchProbability: null,
+        effectiveStartMs: edge.startTimeMs,
+        effectiveEndMs: edge.endTimeMs,
+        effectiveDestArrivalMs: edge.bestDestArrivalMs,
+        savingsVsWalkMin: null,
+      };
+    }
+
+    if (countdownSec <= 10) {
+      return {
+        edge,
+        toNode,
+        isSelected,
+        isCommitted,
+        status: "missed",
+        requiredKmh: 99,
+        countdownSec,
+        accessDistanceMeters: dist,
+        liveSlackSec: null,
+        liveCatchProbability: 0,
+        effectiveStartMs: edge.startTimeMs,
+        effectiveEndMs: edge.endTimeMs,
+        effectiveDestArrivalMs: edge.bestDestArrivalMs,
+        savingsVsWalkMin: null,
+      };
+    }
+
+    const effSec = Math.max(5, countdownSec - BOARDING_BUFFER_SEC);
+    const reqKmh = Math.round(((dist / effSec) * 3.6) * 10) / 10;
+
+    let status: BranchLiveStatus = "chill";
+    if (reqKmh > Math.max(15, profile.maxSprintKmh + 1.5)) status = "missed";
+    else if (reqKmh > Math.max(10.5, profile.jogSpeedKmh + 1.5)) status = "sprint";
+    else if (reqKmh > Math.max(7.2, profile.walkSpeedKmh + 2.2)) status = "run";
+    else if (reqKmh > profile.walkSpeedKmh + 0.6) status = "brisk";
+    else if (reqKmh > Math.max(3.6, profile.walkSpeedKmh - 1.2)) status = "walk";
+
+    return {
+      edge,
+      toNode,
+      isSelected,
+      isCommitted,
+      status,
+      requiredKmh: reqKmh,
+      countdownSec,
+      accessDistanceMeters: dist,
+      liveSlackSec: null,
+      liveCatchProbability: null,
+      effectiveStartMs: edge.startTimeMs,
+      effectiveEndMs: edge.endTimeMs,
+      effectiveDestArrivalMs: edge.bestDestArrivalMs,
+      savingsVsWalkMin: null,
+    };
+  }
+
+  // Scheduled transit branch at a DOWNSTREAM HUB -> dynamically evaluate transfer catchability
+  // against the ACTUAL arrival time of the chosen incoming branch!
+  const transferWalkMeters = Math.max(40, edge.walkMeters || 120);
+  const baseSec = getModeTransferBaseSec(incomingEdge?.mode ?? "BUS", edge.mode, transferWalkMeters);
+  const reqTransferSec = Math.round(baseSec * profile.transferPaceFactor);
+  const effectiveArrivalMs = isLive ? Math.max(arrivalAtNodeMs, nowMs) : arrivalAtNodeMs;
+  const availableGapSec = Math.round((edge.boardTimeMs - effectiveArrivalMs) / 1000);
+  const slackSec = availableGapSec - reqTransferSec;
+  const countdownSec = (edge.boardTimeMs - nowMs) / 1000;
+
+  // Dynamic catch probability when switching incoming Stage 1 branches!
+  const delayScale =
+    incomingEdge?.mode === "SUBWAY"
+      ? 45
+      : incomingEdge?.mode === "BIKE_SHARE"
+        ? 55
+        : incomingEdge?.mode === "TRAM"
+          ? 100
+          : incomingEdge?.mode === "RAIL"
+            ? 210
+            : 140;
+  const z = (slackSec - 15) / Math.max(50, delayScale * 0.65);
+  const prob = availableGapSec < 30 ? 0 : Math.round(Math.min(0.99, Math.max(0.05, 1 / (1 + Math.exp(-z)))) * 100) / 100;
+
+  let status: BranchLiveStatus;
+  if (!isLive && availableGapSec >= reqTransferSec * 0.55) {
+    status = "planned";
+  } else if (availableGapSec < Math.max(35, reqTransferSec * 0.45) || (isLive && countdownSec <= 10)) {
+    status = "missed";
+  } else if (slackSec < 45) {
+    status = "run";
+  } else if (slackSec < 120) {
+    status = "brisk";
+  } else if (slackSec < 240) {
+    status = "walk";
+  } else {
+    status = "chill";
+  }
+
+  return {
+    edge,
+    toNode,
+    isSelected,
+    isCommitted,
+    status,
+    requiredKmh:
+      availableGapSec > 10 && transferWalkMeters > 20
+        ? Math.round(((transferWalkMeters / Math.max(10, availableGapSec - 15)) * 3.6) * 10) / 10
+        : null,
+    countdownSec,
+    accessDistanceMeters: transferWalkMeters,
+    liveSlackSec: slackSec,
+    liveCatchProbability: prob,
+    effectiveStartMs: edge.startTimeMs,
+    effectiveEndMs: edge.endTimeMs,
+    effectiveDestArrivalMs: edge.bestDestArrivalMs,
+    savingsVsWalkMin: null,
+  };
+}
+
+export const activeJourneyAtom = Atom.readable<ActiveJourneyModel | null>((get) => {
   const { plan } = get(currentPlanAtom);
-  if (!plan) return [];
-  const mode = get(queryModeAtom);
-  const isLive = mode === "live";
+  if (!plan || plan.graph.nodes.length === 0) return null;
+
+  const graph = plan.graph;
+  const isLive = get(queryModeAtom) === "live";
   const nowMs = isLive ? get(nowMsAtom) : plan.generatedAtMs;
   const gps = get(gpsEnabledAtom) ? get(gpsPointAtom) : null;
   const profile = get(profileAtom);
+  const chosenByNode = get(chosenEdgeByNodeAtom);
+  const committedIds = new Set(get(committedEdgeIdsAtom));
 
-  return plan.itineraries.map((itinerary) => ({
-    itinerary,
-    pace: evaluatePace(itinerary, nowMs, isLive, gps, profile),
-  }));
-});
+  const nodeById = new Map<string, JourneyNode>(graph.nodes.map((n) => [n.id, n]));
+  const edgeById = new Map<string, JourneyEdge>(graph.edges.map((e) => [e.id, e]));
+  const recommendedSet = new Set(graph.recommendedPathEdgeIds);
 
-export const filteredRoutesAtom = Atom.readable<ReadonlyArray<EvaluatedRoute>>((get) => {
-  const routes = get(evaluatedRoutesAtom);
-  const filter = get(activeFilterAtom);
-  const isLive = get(queryModeAtom) === "live";
+  const stages: DecisionStage[] = [];
+  const activeEdgeIds = new Set<string>();
+  const activeNodeIds = new Set<string>();
+  const pathEdges: JourneyEdge[] = [];
 
-  let list = [...routes];
-  switch (filter) {
-    case "fastest":
-      list.sort((a, b) => a.itinerary.endTimeMs - b.itinerary.endTimeMs);
-      break;
-    case "bubi":
-      list = list.filter((r) => r.itinerary.tags.includes("BUBI_EXPRESS"));
-      break;
-    case "no-res":
-      list = list.filter((r) => !r.itinerary.reservationRequired);
-      break;
-    case "least-walk":
-      list.sort((a, b) => a.itinerary.totalWalkMeters - b.itinerary.totalWalkMeters);
-      break;
-    case "coach":
-      list = list.filter((r) => r.itinerary.tags.includes("DIRECT_COACH"));
-      break;
-    case "best":
-    default:
-      if (isLive) {
-        list.sort((a, b) => {
-          const aMiss = a.pace.urgency === "missed" ? 1 : 0;
-          const bMiss = b.pace.urgency === "missed" ? 1 : 0;
-          return aMiss - bMiss || a.itinerary.score - b.itinerary.score;
+  let currentNodeId = graph.originNodeId;
+  let arrivalAtNodeMs = isLive ? nowMs : plan.generatedAtMs;
+  let incomingEdge: JourneyEdge | null = null;
+  const visited = new Set<string>();
+
+  for (let step = 0; step < 5; step++) {
+    if (visited.has(currentNodeId)) break;
+    visited.add(currentNodeId);
+    const node = nodeById.get(currentNodeId);
+    if (!node) break;
+    activeNodeIds.add(node.id);
+    if (node.kind === "destination") break;
+
+    const outgoingEdges = node.outgoingEdgeIds
+      .map((id) => edgeById.get(id))
+      .filter((e): e is JourneyEdge => Boolean(e));
+    if (outgoingEdges.length === 0) break;
+
+    // Evaluate every parallel branch leaving this node
+    const rawBranches = outgoingEdges
+      .map((edge) => {
+        const toNode = nodeById.get(edge.toNodeId);
+        if (!toNode) return null;
+        return evaluateBranchAtNode({
+          edge,
+          toNode,
+          isOriginStage: step === 0,
+          arrivalAtNodeMs,
+          incomingEdge,
+          nowMs,
+          isLive,
+          gps,
+          originPlace: plan.origin,
+          profile,
+          isSelected: false,
+          isCommitted: committedIds.has(edge.id),
         });
-      }
-      break;
-  }
-  return list;
-});
+      })
+      .filter((b): b is EvaluatedBranch => Boolean(b));
 
-export const heroRouteAtom = Atom.readable<EvaluatedRoute | null>((get) => {
-  const routes = get(evaluatedRoutesAtom);
-  if (routes.length === 0) return null;
-  const selectedId = get(selectedRouteIdAtom);
-  if (selectedId) {
-    const found = routes.find((r) => r.itinerary.id === selectedId);
-    if (found) return found;
+    // Annotate Run-Unlock savings vs comfortable walk-only branches at origin
+    const walkBranches = rawBranches.filter(
+      (b) =>
+        b.status === "chill" ||
+        b.status === "walk" ||
+        b.status === "brisk" ||
+        b.status === "planned",
+    );
+    const bestWalkDest =
+      walkBranches.length > 0
+        ? Math.min(...walkBranches.map((b) => b.effectiveDestArrivalMs))
+        : null;
+
+    const annotatedBranches = rawBranches
+      .map((b) => {
+        let savings: number | null = null;
+        if (
+          step === 0 &&
+          isLive &&
+          bestWalkDest !== null &&
+          (b.status === "run" || b.status === "sprint") &&
+          b.effectiveDestArrivalMs < bestWalkDest - 6 * 60_000
+        ) {
+          savings = Math.round((bestWalkDest - b.effectiveDestArrivalMs) / 60_000);
+        }
+        return { ...b, savingsVsWalkMin: savings };
+      })
+      .sort((a, b) => {
+        // Missed branches sink to bottom; catchable branches sort by earliest destination arrival
+        const am = a.status === "missed" ? 1 : 0;
+        const bm = b.status === "missed" ? 1 : 0;
+        if (am !== bm) return am - bm;
+        return (
+          a.effectiveDestArrivalMs - b.effectiveDestArrivalMs ||
+          a.effectiveStartMs - b.effectiveStartMs
+        );
+      });
+
+    // Pick chosen branch: explicit user choice > recommended path (if catchable!) > best catchable branch
+    const explicitId = chosenByNode[node.id];
+    let picked =
+      (explicitId ? annotatedBranches.find((b) => b.edge.id === explicitId) : null) ??
+      annotatedBranches.find((b) => recommendedSet.has(b.edge.id) && b.status !== "missed") ??
+      annotatedBranches.find((b) => b.status !== "missed") ??
+      annotatedBranches[0] ??
+      null;
+
+    const branches = annotatedBranches.map((b) => ({
+      ...b,
+      isSelected: picked !== null && b.edge.id === picked.edge.id,
+    }));
+    if (picked) {
+      picked = branches.find((b) => b.isSelected) ?? picked;
+    }
+
+    const isCommitted = picked !== null && committedIds.has(picked.edge.id);
+    stages.push({
+      index: step,
+      node,
+      arrivalAtNodeMs,
+      incomingEdge,
+      chosenBranch: picked,
+      isCommitted,
+      branches,
+    });
+
+    if (!picked) break;
+    activeEdgeIds.add(picked.edge.id);
+    pathEdges.push(picked.edge);
+    incomingEdge = picked.edge;
+    arrivalAtNodeMs = picked.effectiveEndMs;
+    currentNodeId = picked.edge.toNodeId;
   }
-  const catchable = routes.find((r) => r.pace.urgency !== "missed");
-  return catchable ?? routes[0] ?? null;
+
+  activeNodeIds.add(graph.destinationNodeId);
+
+  const firstStart = stages[0]?.chosenBranch?.effectiveStartMs ?? nowMs;
+  const finalArrivalMs =
+    stages[stages.length - 1]?.chosenBranch?.effectiveEndMs ?? arrivalAtNodeMs;
+  const totalDurationSec = Math.max(60, Math.round((finalArrivalMs - firstStart) / 1000));
+  const currentDecisionStage = stages.find((s) => !s.isCommitted) ?? stages[stages.length - 1] ?? null;
+
+  return {
+    stages,
+    activeEdgeIds,
+    activeNodeIds,
+    pathEdges,
+    totalDurationSec,
+    finalArrivalMs,
+    currentDecisionStage,
+    committedCount: stages.filter((s) => s.isCommitted).length,
+  };
 });
 
 // ============================================================================
@@ -448,6 +835,8 @@ export const sseSubscriptionAtom = Atom.readable<void>((get) => {
         );
         get.set(lastStreamEventAtom, parsed);
         get.set(sseStateAtom, "live");
+        // Refresh live vehicle positions on every SSE heartbeat/snapshot (every 15s)
+        get.set(vehicleNonceAtom, get.once(vehicleNonceAtom) + 1);
         if (parsed.type === "snapshot" || parsed.type === "anomaly") {
           get.set(refreshNonceAtom, get.once(refreshNonceAtom) + 1);
         }
@@ -470,6 +859,7 @@ export const sseSubscriptionAtom = Atom.readable<void>((get) => {
   const onOnline = () => {
     if (!disposed) {
       get.set(refreshNonceAtom, get.once(refreshNonceAtom) + 1);
+      get.set(vehicleNonceAtom, get.once(vehicleNonceAtom) + 1);
       if (!es || es.readyState === EventSource.CLOSED) connect();
     }
   };

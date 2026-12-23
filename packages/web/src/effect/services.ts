@@ -6,6 +6,7 @@ import {
   DEFAULT_USER_PROFILE,
   type DelayStat,
   DelayStatSchema,
+  type ForkRequest,
   type GeocodeResponse,
   GeocodeResponseSchema,
   type RoutePlanRequest,
@@ -13,6 +14,8 @@ import {
   RoutePlanResponseSchema,
   type UserProfile,
   UserProfileSchema,
+  type VehicleMarker,
+  VehicleMarkerSchema,
 } from "@commute/shared";
 import { Context, Data, Effect, Layer, Schema } from "effect";
 
@@ -32,12 +35,26 @@ const TelemetryResponseSchema = Schema.Struct({
   stats: Schema.Array(DelayStatSchema),
 });
 
+export interface VehiclesResponse {
+  readonly updatedAtMs: number;
+  readonly count: number;
+  readonly vehicles: ReadonlyArray<VehicleMarker>;
+}
+
+const VehiclesResponseSchema = Schema.Struct({
+  updatedAtMs: Schema.Number,
+  count: Schema.Number,
+  vehicles: Schema.Array(VehicleMarkerSchema),
+});
+
 export interface CommuteApiShape {
   readonly getConfig: () => Effect.Effect<AppPublicConfig, ApiError>;
   readonly geocode: (query: string) => Effect.Effect<GeocodeResponse, ApiError>;
   readonly plan: (req: RoutePlanRequest) => Effect.Effect<RoutePlanResponse, ApiError>;
+  readonly fork: (req: ForkRequest) => Effect.Effect<RoutePlanResponse, ApiError>;
   readonly getStatus: () => Effect.Effect<CorridorStatusResponse, ApiError>;
   readonly getTelemetry: () => Effect.Effect<TelemetryResponse, ApiError>;
+  readonly getVehicles: () => Effect.Effect<VehiclesResponse, ApiError>;
 }
 
 export class CommuteApi extends Context.Service<CommuteApi, CommuteApiShape>()(
@@ -112,12 +129,19 @@ export const CommuteApiLive: Layer.Layer<CommuteApi> = Layer.succeed(CommuteApi,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
     }),
+  fork: (req) =>
+    fetchAndDecode("/api/fork", RoutePlanResponseSchema, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    }),
   getStatus: () => fetchAndDecode("/api/status", CorridorStatusResponseSchema),
   getTelemetry: () => fetchAndDecode("/api/telemetry/delays", TelemetryResponseSchema),
+  getVehicles: () => fetchAndDecode("/api/vehicles", VehiclesResponseSchema),
 });
 
 const PROFILE_KEY = "transit-runner:v2:profile";
-const PLAN_PREFIX = "transit-runner:v2:plan:";
+const PLAN_PREFIX = "transit-runner:v3:plan:";
 const STATUS_KEY = "transit-runner:v2:status";
 
 export const OfflineCacheLive: Layer.Layer<OfflineCache> = Layer.succeed(OfflineCache, {

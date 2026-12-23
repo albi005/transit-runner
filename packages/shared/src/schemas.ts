@@ -133,6 +133,8 @@ export const CorridorLegSchema = Schema.Struct({
   requiredSpeedKmh: Schema.NullOr(Schema.Number),
   bubi: Schema.NullOr(BubiLegInfoSchema),
   liveVehicle: Schema.NullOr(LiveVehicleSummarySchema),
+  /** Google-encoded polyline (precision 5) for true street/rail geometry on the live map. */
+  geometry: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type CorridorLeg = typeof CorridorLegSchema.Type;
 
@@ -337,12 +339,83 @@ export const EngineStatsSchema = Schema.Struct({
 });
 export type EngineStats = typeof EngineStatsSchema.Type;
 
+export const JourneyNodeSchema = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["origin", "hub", "destination"]),
+  name: Schema.String,
+  lat: Schema.Number,
+  lon: Schema.Number,
+  stage: Schema.Number,
+  stopIds: Schema.Array(Schema.String),
+  earliestArrivalMs: Schema.Number,
+  bestDestArrivalMs: Schema.Number,
+  outgoingEdgeIds: Schema.Array(Schema.String),
+  incomingEdgeIds: Schema.Array(Schema.String),
+  bubiDocks: Schema.Array(BubiDockStatusSchema),
+});
+export type JourneyNode = typeof JourneyNodeSchema.Type;
+
+export const JourneyEdgeSchema = Schema.Struct({
+  id: Schema.String,
+  fromNodeId: Schema.String,
+  toNodeId: Schema.String,
+  mode: TransitModeSchema,
+  displayLine: Schema.String,
+  headsign: Schema.NullOr(Schema.String),
+  platform: Schema.NullOr(Schema.String),
+  badgeBg: Schema.String,
+  badgeFg: Schema.String,
+  startTimeMs: Schema.Number,
+  boardTimeMs: Schema.Number,
+  endTimeMs: Schema.Number,
+  durationSec: Schema.Number,
+  walkMeters: Schema.Number,
+  bikeMeters: Schema.Number,
+  realTime: Schema.Boolean,
+  dataSource: Schema.Literals(["bkk", "emma", "bubi", "valhalla", "computed"]),
+  departureDelaySec: Schema.Number,
+  fareHuf: Schema.NullOr(Schema.Number),
+  fareLabel: Schema.NullOr(Schema.String),
+  coveredByPass: Schema.Boolean,
+  reservationRequired: Schema.Boolean,
+  requiredSpeedKmh: Schema.Number,
+  catchProbability: Schema.NullOr(Schema.Number),
+  bestDestArrivalMs: Schema.Number,
+  deltaFromBestMin: Schema.Number,
+  tags: Schema.Array(RouteTagSchema),
+  isOnDemand: Schema.Boolean,
+  legs: Schema.Array(CorridorLegSchema),
+  liveVehicle: Schema.NullOr(LiveVehicleSummarySchema),
+});
+export type JourneyEdge = typeof JourneyEdgeSchema.Type;
+
+export const JourneyGraphSchema = Schema.Struct({
+  originNodeId: Schema.String,
+  destinationNodeId: Schema.String,
+  nodes: Schema.Array(JourneyNodeSchema),
+  edges: Schema.Array(JourneyEdgeSchema),
+  recommendedPathEdgeIds: Schema.Array(Schema.String),
+  generatedAtMs: Schema.Number,
+});
+export type JourneyGraph = typeof JourneyGraphSchema.Type;
+
+export const ForkRequestSchema = Schema.Struct({
+  fromPlace: PlaceSchema,
+  destination: PlaceSchema,
+  /** Epoch ms from which onward departures should be searched (defaults to now). */
+  departAfterMs: Schema.optional(Schema.NullOr(Schema.Number)),
+  gps: Schema.optional(Schema.NullOr(GeoPointSchema)),
+  profile: Schema.optional(UserProfileSchema),
+});
+export type ForkRequest = typeof ForkRequestSchema.Type;
+
 export const RoutePlanResponseSchema = Schema.Struct({
   origin: PlaceSchema,
   destination: PlaceSchema,
   mode: Schema.Literals(["live", "depart", "arrive"]),
   generatedAtMs: Schema.Number,
   itineraries: Schema.Array(CorridorItinerarySchema),
+  graph: JourneyGraphSchema,
   weather: Schema.NullOr(WeatherSnapshotSchema),
   bubiDocks: Schema.Array(BubiDockStatusSchema),
   alerts: Schema.Array(CorridorAlertSchema),
