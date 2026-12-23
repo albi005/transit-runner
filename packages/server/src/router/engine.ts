@@ -506,6 +506,31 @@ function evaluateTransfers(
       );
     }
 
+    // Transfers INTO an on-demand MOL Bubi bike cannot be "missed" due to train delay —
+    // reliability depends only on bike availability at the dock, not timetable slack!
+    if (nextLeg.mode === "BIKE_SHARE") {
+      const bikes = nextLeg.bubi?.originBikesAvailable ?? 0;
+      const catchProbability = bikes >= 5 ? 0.98 : bikes >= 2 ? 0.92 : bikes === 1 ? 0.78 : 0.4;
+      const riskLevel: TransferAnalysis["riskLevel"] =
+        bikes >= 2 ? "safe" : bikes === 1 ? "tight" : "risky";
+      const bikeWord = bikes === 1 ? "bike" : "bikes";
+      analyses.push({
+        atHubName: nextLeg.fromName,
+        fromLine: fromLeg.displayLine,
+        toLine: nextLeg.displayLine,
+        walkMeters,
+        requiredTransferSec: Math.round((walkMeters / (5.0 / 3.6)) * profile.transferPaceFactor),
+        availableGapSec: Math.round((nextLeg.startTimeMs - fromLeg.endTimeMs) / 1000),
+        slackSec: 999,
+        catchProbability,
+        reliabilitySource: "prior",
+        sampleCount: 0,
+        riskLevel,
+        note: `On-demand pickup — ${bikes} ${bikeWord} ready at ${nextLeg.fromName} (${walkMeters}m walk, no departure cutoff)`,
+      });
+      continue;
+    }
+
     const baseSec = getModeTransferBaseSec(fromLeg.mode, nextLeg.mode, walkMeters);
     const requiredTransferSec = Math.round(baseSec * profile.transferPaceFactor);
     const availableGapSec = Math.round((nextLeg.startTimeMs - fromLeg.endTimeMs) / 1000);
@@ -667,7 +692,12 @@ export function buildHybridCorridorRoutes(ctx: HybridRouterContext): HybridRoute
 
   let bkkOverlayMatches = 0;
   const enrichedBase: CorridorLeg[][] = ctx.rawItineraries.map((raw) => {
-    const { legs: withBkk, matched } = applyBkkOverlayToLegs(raw.legs, bkkByTripStop);
+    const renamed = raw.legs.map((l) => ({
+      ...l,
+      fromName: l.fromName === "Origin" ? ctx.origin.shortName : l.fromName,
+      toName: l.toName === "Destination" ? ctx.destination.shortName : l.toName,
+    }));
+    const { legs: withBkk, matched } = applyBkkOverlayToLegs(renamed, bkkByTripStop);
     bkkOverlayMatches += matched;
     return bindLiveVehicles(withBkk, vehiclesByTrip);
   });
