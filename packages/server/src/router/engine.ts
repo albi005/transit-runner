@@ -734,16 +734,55 @@ export function buildHybridCorridorRoutes(ctx: HybridRouterContext): HybridRoute
 
     const bailouts = buildBailouts(legs, ctx.bailoutTrips, endTimeMs);
 
-    // MÁV fare & reservation enrichment
+    // MÁV fare, Hungary Pass (Országbérlet) & Student Card enrichment
     const railLeg = legs.find((l) => l.mode === "RAIL");
-    const fareInfo = railLeg?.trainNumber ? ctx.fares.get(railLeg.trainNumber) : undefined;
-    const fareHuf = fareInfo?.fareHuf ?? null;
-    const reservationRequired =
-      fareInfo?.reservationRequired ??
-      Boolean(railLeg?.displayLine.toUpperCase().startsWith("IC"));
-    const fullness = fareInfo?.fullness ?? null;
+    const isIcLeg = Boolean(
+      railLeg && /^(IC|EC|RJ)\b/i.test(railLeg.displayLine.trim()),
+    );
+    const fareInfo = railLeg?.trainNumber
+      ? ctx.fares.get(`${railLeg.trainNumber}:${isIcLeg ? "ic" : "std"}`) ??
+        ctx.fares.get(railLeg.trainNumber)
+      : undefined;
 
+    const reservationRequired =
+      fareInfo?.reservationRequired ?? isIcLeg;
+    const fullness = fareInfo?.fullness ?? null;
     const hasBubi = legs.some((l) => l.mode === "BIKE_SHARE");
+    const hasTransit = legs.some((l) => isTransit(l.mode));
+
+    let fareHuf: number | null = fareInfo?.fareHuf ?? null;
+    let coveredByPass = false;
+    let fareLabel: string | null = null;
+
+    if (profile.hasHungaryPass) {
+      if (railLeg) {
+        if (fareHuf === 0 || (!reservationRequired && fareHuf === null)) {
+          fareHuf = 0;
+          coveredByPass = true;
+          fareLabel = "0 Ft · Hungary Pass";
+        } else if (fareHuf !== null && fareHuf > 0) {
+          coveredByPass = false;
+          fareLabel = `${fareHuf} Ft · Seat res`;
+        } else {
+          coveredByPass = false;
+          fareLabel = "Seat res needed";
+        }
+      } else if (hasTransit) {
+        // Hungary Pass covers BKK, Volán regional coaches, and suburban rail (HÉV)
+        fareHuf = 0;
+        coveredByPass = true;
+        fareLabel = "0 Ft · Hungary Pass";
+      }
+    } else if (railLeg && fareHuf !== null) {
+      if (profile.hasStudentCard) {
+        fareLabel = reservationRequired
+          ? `${fareHuf} Ft · Student + Res`
+          : `${fareHuf} Ft · Student 50%`;
+      } else {
+        fareLabel = reservationRequired ? `${fareHuf} Ft · IC Res` : `${fareHuf} Ft`;
+      }
+    }
+
     const isDirectCoach = legs.some((l) => l.mode === "COACH") && !railLeg;
     const hasDelayRescue = legs.some((l) => isTransit(l.mode) && l.realTime && l.departureDelaySec >= 120);
 
@@ -793,6 +832,8 @@ export function buildHybridCorridorRoutes(ctx: HybridRouterContext): HybridRoute
       bailouts,
       tags,
       fareHuf,
+      fareLabel,
+      coveredByPass,
       reservationRequired,
       fullness,
       weatherPenalty,

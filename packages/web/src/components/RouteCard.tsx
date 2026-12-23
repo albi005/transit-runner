@@ -182,11 +182,20 @@ export function RouteCard({
               >
                 {relPct}%
               </span>
-              {itinerary.fareHuf !== null && (
+              {(itinerary.fareLabel || itinerary.fareHuf !== null) && (
                 <>
                   <span>·</span>
-                  <span>
-                    {itinerary.fareHuf} Ft{itinerary.reservationRequired ? " · IC Res" : ""}
+                  <span
+                    className={
+                      itinerary.coveredByPass
+                        ? "text-emerald-300 font-semibold"
+                        : itinerary.reservationRequired
+                          ? "text-amber-300 font-semibold"
+                          : "text-slate-300"
+                    }
+                  >
+                    {itinerary.fareLabel ??
+                      `${itinerary.fareHuf} Ft${itinerary.reservationRequired ? " · IC Res" : ""}`}
                   </span>
                 </>
               )}

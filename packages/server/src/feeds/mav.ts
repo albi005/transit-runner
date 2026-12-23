@@ -4,17 +4,25 @@ import type { MavFareInfo } from "./types.js";
 
 const MAV_API_BASE = "https://jegy-a.mav.hu/IK_API_PROD/api";
 const ADULT_KEY = "HU_44_025-065";
+const STUDENT_YOUTH_KEY = "HU_107_018-025";
+const HUNGARY_PASS_DISCOUNT = "HU_ORSZAGBERLET";
 
 export class MavFeedError extends Data.TaggedError("MavFeedError")<{
   readonly message: string;
   readonly cause?: unknown;
 }> {}
 
+export interface MavFareOptions {
+  readonly when?: Date;
+  readonly hasHungaryPass?: boolean;
+  readonly hasStudentCard?: boolean;
+}
+
 export interface MavFeedShape {
   readonly fetchFaresForPair: (
     fromStationCode: string,
     toStationCode: string,
-    when?: Date,
+    options?: MavFareOptions,
   ) => Effect.Effect<ReadonlyMap<string, MavFareInfo>, MavFeedError>;
 }
 
@@ -44,14 +52,21 @@ export const MavFeedLive: Layer.Layer<MavFeed> = Layer.sync(MavFeed, () => {
   const cache = new Map<string, { fares: Map<string, MavFareInfo>; fetchedAtMs: number }>();
 
   return {
-    fetchFaresForPair: (fromStationCode, toStationCode, when = new Date()) =>
+    fetchFaresForPair: (fromStationCode, toStationCode, options = {}) =>
       Effect.gen(function* () {
+        const when = options.when ?? new Date();
+        const hasHungaryPass = Boolean(options.hasHungaryPass);
+        const hasStudentCard = Boolean(options.hasStudentCard);
+
         const hourBucket = Math.floor(when.getTime() / (2 * 3600_000));
-        const cacheKey = `${fromStationCode}->${toStationCode}:${hourBucket}`;
+        const cacheKey = `${fromStationCode}->${toStationCode}:${hourBucket}:hp=${hasHungaryPass ? 1 : 0}:st=${hasStudentCard ? 1 : 0}`;
         const cached = cache.get(cacheKey);
         if (cached && Date.now() - cached.fetchedAtMs < 600_000) {
           return cached.fares;
         }
+
+        const customerTypeKey = hasStudentCard ? STUDENT_YOUTH_KEY : ADULT_KEY;
+        const customerDiscountsKeys = hasHungaryPass ? [HUNGARY_PASS_DISCOUNT] : [];
 
         const resp = yield* Effect.tryPromise({
           try: async () => {
@@ -77,8 +92,8 @@ export const MavFeedLive: Layer.Layer<MavFeed> = Layer.sync(MavFeed, () => {
                   passangers: [
                     {
                       passengerCount: 1,
-                      customerTypeKey: ADULT_KEY,
-                      customerDiscountsKeys: [],
+                      customerTypeKey,
+                      customerDiscountsKeys,
                       passengerId: 1,
                     },
                   ],
@@ -86,7 +101,7 @@ export const MavFeedLive: Layer.Layer<MavFeed> = Layer.sync(MavFeed, () => {
                   isTravelEndTime: false,
                   isReturnTravelEndTime: false,
                   isSupplementaryTicketsOnly: false,
-                  hasHungaryPass: false,
+                  hasHungaryPass,
                   travelStartDate: when.toISOString(),
                   selectedServices: [],
                   selectedSearchServices: [],
@@ -109,33 +124,48 @@ export const MavFeedLive: Layer.Layer<MavFeed> = Layer.sync(MavFeed, () => {
 
         const fares = new Map<string, MavFareInfo>();
         for (const r of resp.route ?? []) {
-          const fareHuf = r.travelClasses?.[0]?.price?.amount ?? null;
+          const rawAmount = r.travelClasses?.[0]?.price?.amount;
+          const fareHuf = typeof rawAmount === "number" ? rawAmount : null;
+
           for (const leg of r.details?.routes ?? []) {
             const td = leg.trainDetails;
             const num = td?.trainNumber?.replace(/\D/g, "");
             if (!num) continue;
+
             const trainKind = td?.trainKind?.name ?? null;
+            const isIcKind = Boolean(
+              trainKind && /intercity|eurocity|railjet/i.test(trainKind),
+            );
+            // With Hungary Pass, any non-zero amount from MÁV ELVIRA is a mandatory seat reservation/supplement
             const reservationRequired =
               Boolean(td?.placeReservationNeeded) ||
               Boolean(leg.placeReservationNeeded) ||
-              Boolean(trainKind?.toLowerCase().includes("intercity"));
+              isIcKind ||
+              (hasHungaryPass && fareHuf !== null && fareHuf > 0);
             const fullness = td?.fullness && td.fullness !== "Unknown" ? td.fullness : null;
 
+            const info: MavFareInfo = {
+              trainNumber: num,
+              fareHuf,
+              reservationRequired,
+              fullness,
+              trainKind,
+            };
+
+            // Store both class-specific key (coupled IC vs gyorsvonat) and generic trainNumber fallback
+            const classKey = `${num}:${isIcKind ? "ic" : "std"}`;
+            if (!fares.has(classKey)) {
+              fares.set(classKey, info);
+            }
             const existing = fares.get(num);
-            if (!existing || (fareHuf !== null && existing.fareHuf === null)) {
-              fares.set(num, {
-                trainNumber: num,
-                fareHuf,
-                reservationRequired,
-                fullness,
-                trainKind,
-              });
+            if (!existing || (isIcKind && !existing.reservationRequired)) {
+              fares.set(num, info);
             }
           }
         }
 
         cache.set(cacheKey, { fares, fetchedAtMs: Date.now() });
-        if (cache.size > 32) {
+        if (cache.size > 48) {
           const oldest = cache.keys().next().value;
           if (oldest) cache.delete(oldest);
         }

@@ -56,6 +56,10 @@ export const UserProfileSchema = Schema.Struct({
   rainShield: Schema.Boolean,
   /** Multiplier on physical transfer times (0.7 fast mover .. 1.4 relaxed). */
   transferPaceFactor: Schema.Number,
+  /** Hungarian national pass (Országbérlet — covers BKK, Volán, non-IC MÁV rail; IC only pays seat reservation). */
+  hasHungaryPass: Schema.Boolean,
+  /** Student card / Youth 50% fare discount (Diák / 14–25). */
+  hasStudentCard: Schema.Boolean,
 });
 export type UserProfile = typeof UserProfileSchema.Type;
 
@@ -69,6 +73,8 @@ export const DEFAULT_USER_PROFILE: UserProfile = {
   preferNoReservation: false,
   rainShield: false,
   transferPaceFactor: 1.0,
+  hasHungaryPass: false,
+  hasStudentCard: false,
 };
 
 export const BubiLegInfoSchema = Schema.Struct({
@@ -174,6 +180,8 @@ export const CorridorItinerarySchema = Schema.Struct({
   bailouts: Schema.Array(BailoutOptionSchema),
   tags: Schema.Array(RouteTagSchema),
   fareHuf: Schema.NullOr(Schema.Number),
+  fareLabel: Schema.NullOr(Schema.String),
+  coveredByPass: Schema.Boolean,
   reservationRequired: Schema.Boolean,
   fullness: Schema.NullOr(Schema.String),
   weatherPenalty: Schema.Number,

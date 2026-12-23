@@ -10,6 +10,7 @@ import {
   CloudRain,
   Compass,
   Flame,
+  GraduationCap,
   Link2,
   MapPin,
   Navigation,
@@ -17,6 +18,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sun,
+  Ticket,
   WifiOff,
   Zap,
 } from "lucide-react";
@@ -359,58 +361,94 @@ export function App() {
 
               {gpsError && <div className="text-[11px] text-rose-300 px-1">GPS: {gpsError}</div>}
 
-              {/* LIVE vs Plan Time Bar */}
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950/80 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setQueryMode("live")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                      isLive
-                        ? "bg-emerald-500 text-slate-950"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    <Radio className="w-3.5 h-3.5" />
-                    LIVE
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setQueryMode(queryMode === "live" ? "depart" : queryMode)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                      !isLive
-                        ? "bg-indigo-500 text-white"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    <CalendarClock className="w-3.5 h-3.5" />
-                    Plan Time
-                  </button>
-                </div>
-
-                {!isLive && (
-                  <div className="flex flex-wrap items-center gap-1.5 flex-1">
+              {/* LIVE vs Plan Time + Quick Pass/Card Toggles */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950/80 p-0.5">
                     <button
                       type="button"
-                      onClick={() => setQueryMode(queryMode === "depart" ? "arrive" : "depart")}
-                      className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-xs font-bold text-indigo-200 hover:bg-indigo-500/25 transition"
+                      onClick={() => setQueryMode("live")}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                        isLive
+                          ? "bg-emerald-500 text-slate-950"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
                     >
-                      {queryMode === "depart" ? "Depart at" : "Arrive by"}
+                      <Radio className="w-3.5 h-3.5" />
+                      LIVE
                     </button>
-                    <input
-                      type="date"
-                      value={planDate}
-                      onChange={(e) => e.target.value && setPlanDate(e.target.value)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-mono text-white"
-                    />
-                    <input
-                      type="time"
-                      value={planTime}
-                      onChange={(e) => e.target.value && setPlanTime(e.target.value)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-mono text-white"
-                    />
+                    <button
+                      type="button"
+                      onClick={() => setQueryMode(queryMode === "live" ? "depart" : queryMode)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                        !isLive
+                          ? "bg-indigo-500 text-white"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      <CalendarClock className="w-3.5 h-3.5" />
+                      Plan Time
+                    </button>
                   </div>
-                )}
+
+                  {!isLive && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setQueryMode(queryMode === "depart" ? "arrive" : "depart")}
+                        className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-xs font-bold text-indigo-200 hover:bg-indigo-500/25 transition"
+                      >
+                        {queryMode === "depart" ? "Depart at" : "Arrive by"}
+                      </button>
+                      <input
+                        type="date"
+                        value={planDate}
+                        onChange={(e) => e.target.value && setPlanDate(e.target.value)}
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-mono text-white"
+                      />
+                      <input
+                        type="time"
+                        value={planTime}
+                        onChange={(e) => e.target.value && setPlanTime(e.target.value)}
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-mono text-white"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* One-tap Hungary Pass & Student Card toggles */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setProfile({ ...profile, hasHungaryPass: !profile.hasHungaryPass })
+                    }
+                    title="Toggle Hungary Pass (Országbérlet)"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                      profile.hasHungaryPass
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                        : "border-slate-800 bg-slate-950/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    }`}
+                  >
+                    <Ticket className="w-3 h-3" />
+                    HU Pass
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setProfile({ ...profile, hasStudentCard: !profile.hasStudentCard })
+                    }
+                    title="Toggle Student Card (Diák / 14–25 50% discount)"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                      profile.hasStudentCard
+                        ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                        : "border-slate-800 bg-slate-950/70 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                    }`}
+                  >
+                    <GraduationCap className="w-3.5 h-3.5" />
+                    Student
+                  </button>
+                </div>
               </div>
             </section>
 

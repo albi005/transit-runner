@@ -125,7 +125,10 @@ export const OfflineCacheLive: Layer.Layer<OfflineCache> = Layer.succeed(Offline
     try {
       const raw = localStorage.getItem(PROFILE_KEY);
       if (!raw) return DEFAULT_USER_PROFILE;
-      return Schema.decodeUnknownSync(UserProfileSchema)(JSON.parse(raw));
+      return Schema.decodeUnknownSync(UserProfileSchema)({
+        ...DEFAULT_USER_PROFILE,
+        ...JSON.parse(raw),
+      });
     } catch {
       return DEFAULT_USER_PROFILE;
     }

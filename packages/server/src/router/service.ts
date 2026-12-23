@@ -121,7 +121,7 @@ export const CorridorRouterLive: Layer.Layer<
             ? req.gps.lon
             : req.origin.lon;
 
-        const cacheKey = `${fromLat.toFixed(3)},${fromLon.toFixed(3)}->${req.destination.lat.toFixed(3)},${req.destination.lon.toFixed(3)}:${req.mode}:${parsedTime ? `${parsedTime.date}T${parsedTime.time.slice(0, 5)}` : "live"}:${profile.allowRunUnlocks ? 1 : 0}`;
+        const cacheKey = `${fromLat.toFixed(3)},${fromLon.toFixed(3)}->${req.destination.lat.toFixed(3)},${req.destination.lon.toFixed(3)}:${req.mode}:${parsedTime ? `${parsedTime.date}T${parsedTime.time.slice(0, 5)}` : "live"}:${profile.allowRunUnlocks ? 1 : 0}:hp=${profile.hasHungaryPass ? 1 : 0}:st=${profile.hasStudentCard ? 1 : 0}`;
         const cacheTtlMs = isLive ? 22_000 : 90_000;
         const cached = queryCache.get(cacheKey);
 
@@ -234,11 +234,11 @@ export const CorridorRouterLive: Layer.Layer<
             [
               firstRailPair
                 ? mav
-                    .fetchFaresForPair(
-                      firstRailPair[0],
-                      firstRailPair[1],
-                      new Date(referenceTimeMs),
-                    )
+                    .fetchFaresForPair(firstRailPair[0], firstRailPair[1], {
+                      when: new Date(referenceTimeMs),
+                      hasHungaryPass: profile.hasHungaryPass,
+                      hasStudentCard: profile.hasStudentCard,
+                    })
                     .pipe(Effect.result)
                 : Effect.succeed(Result.succeed(new Map<string, MavFareInfo>() as ReadonlyMap<string, MavFareInfo>)),
               bailoutTargets.length > 0

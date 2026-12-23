@@ -267,14 +267,18 @@ export function HeroPaceCard({
           {itinerary.transfers === 0 ? "Direct · No transfers" : `${relPct}% transfer confidence`}
         </span>
 
-        {itinerary.fareHuf !== null && (
-          <span className="inline-flex items-center gap-1 rounded-lg bg-slate-800/80 px-2 py-1 text-slate-200 font-medium tabular-nums">
-            {itinerary.fareHuf} Ft
-            {itinerary.reservationRequired ? (
-              <span className="text-amber-300 font-semibold">· Seat res</span>
-            ) : (
-              <span className="text-emerald-400">· No res</span>
-            )}
+        {(itinerary.fareLabel || itinerary.fareHuf !== null) && (
+          <span
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold tabular-nums ${
+              itinerary.coveredByPass
+                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                : itinerary.reservationRequired
+                  ? "bg-amber-500/15 text-amber-200 border border-amber-500/30"
+                  : "bg-slate-800/80 text-slate-200"
+            }`}
+          >
+            {itinerary.fareLabel ??
+              `${itinerary.fareHuf} Ft${itinerary.reservationRequired ? " · Seat res" : ""}`}
           </span>
         )}
 

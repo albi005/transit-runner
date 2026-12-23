@@ -91,13 +91,69 @@ export function ProfilePanel({ profile, onChange }: ProfilePanelProps) {
         </label>
       </div>
 
+      {/* Passes & Discounts (MÁV ELVIRA live pricing) */}
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+          Passes &amp; Fare Discounts
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => update("hasHungaryPass", !profile.hasHungaryPass)}
+            className={`rounded-xl border p-2.5 text-left transition ${
+              profile.hasHungaryPass
+                ? "border-emerald-500/60 bg-emerald-500/15 text-white"
+                : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold">Hungary Pass (Országbérlet)</span>
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  profile.hasHungaryPass ? "bg-emerald-400" : "bg-slate-700"
+                }`}
+              />
+            </div>
+            <div className="mt-0.5 text-[10px] text-slate-400">
+              0 Ft on BKK, Volán &amp; non-IC rail · Seat reservation only on IC
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => update("hasStudentCard", !profile.hasStudentCard)}
+            className={`rounded-xl border p-2.5 text-left transition ${
+              profile.hasStudentCard
+                ? "border-sky-500/60 bg-sky-500/15 text-white"
+                : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold">Student Card (Diák / 14–25)</span>
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  profile.hasStudentCard ? "bg-sky-400" : "bg-slate-700"
+                }`}
+              />
+            </div>
+            <div className="mt-0.5 text-[10px] text-slate-400">
+              50% off single rail tickets (or Student Országbérlet with pass)
+            </div>
+          </button>
+        </div>
+      </div>
+
       {/* Mode & Preference Toggles */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         {(
           [
             { key: "allowBubi", label: "MOL Bubi + Rail", desc: "Bike-share feeders" },
             { key: "allowRunUnlocks", label: "Run Unlocks", desc: "Catch earlier transit" },
-            { key: "preferNoReservation", label: "Avoid IC Res", desc: "Prefer non-reserved" },
+            {
+              key: "preferNoReservation",
+              label: profile.hasHungaryPass ? "Free with Pass" : "Avoid IC Res",
+              desc: profile.hasHungaryPass ? "Skip paid IC seat res" : "Prefer non-reserved",
+            },
             { key: "rainShield", label: "Rain Shield", desc: "Penalize bike & walks" },
           ] as const
         ).map((item) => {
