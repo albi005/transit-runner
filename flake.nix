@@ -2,7 +2,7 @@
   description = "Real-time multimodal transit router & Run-O-Meter for Hungary (Effect 4 + React 19 + Bun + SQLite)";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
   outputs =
