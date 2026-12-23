@@ -9,7 +9,13 @@ import {
 } from "@commute/shared";
 import { Bike, Crosshair, GitFork, LocateFixed, Radio } from "lucide-react";
 import * as maplibregl from "maplibre-gl";
+import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import { useEffect, useMemo, useRef, useState } from "react";
+
+// MapLibre GL v6 ESM resolves its Web Worker relative to import.meta.url, which breaks
+// when Vite bundles maplibre-gl into /assets/maplibre-*.js without emitting the worker.
+// Explicitly bundling the self-contained worker via Vite ?url fixes blank canvases everywhere.
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 
 const CARTO_DARK_STYLE = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
 
@@ -84,6 +90,7 @@ export function CorridorLiveMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
+  const [mapError, setMapError] = useState<string | null>(null);
 
   // Refs for latest callbacks inside MapLibre event handlers
   const callbacksRef = useRef({
@@ -229,7 +236,26 @@ export function CorridorLiveMap({
 
     map.addControl(new maplibregl.NavigationControl({ showCompass: true }), "bottom-right");
 
+    map.on("error", (ev) => {
+      const msg = ev?.error?.message;
+      if (msg && !msg.includes("AbortError")) {
+        console.error("[CorridorLiveMap] MapLibre error:", ev.error);
+        setMapError(msg);
+      }
+    });
+
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            map.resize();
+          })
+        : null;
+    if (resizeObserver && containerRef.current) {
+      resizeObserver.observe(containerRef.current);
+    }
+
     map.on("load", () => {
+      setMapError(null);
       // Routes source
       map.addSource("journey-routes", {
         type: "geojson",
@@ -441,6 +467,7 @@ export function CorridorLiveMap({
 
     mapRef.current = map;
     return () => {
+      resizeObserver?.disconnect();
       map.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -484,7 +511,7 @@ export function CorridorLiveMap({
 
       const el = document.createElement("button");
       el.type = "button";
-      el.style.cssText = "border:0;background:transparent;padding:0;cursor:pointer;";
+      el.style.cssText = "border:0;background:transparent;padding:0;cursor:pointer;z-index:20;";
 
       if (node.kind === "origin" || node.kind === "destination") {
         const color = node.kind === "origin" ? "#10B981" : "#06B6D4";
@@ -534,11 +561,13 @@ export function CorridorLiveMap({
 
     for (const dock of bubiDocks) {
       const el = document.createElement("div");
+      el.style.zIndex = "8";
       const hasBikes = dock.bikesAvailable > 0;
       el.innerHTML = `
         <div title="${escapeHtml(dock.name)}: ${dock.bikesAvailable} bikes / ${dock.docksAvailable} docks"
-             style="background:${hasBikes ? "#84CC16" : "#475569"};color:#070B14;font-size:10px;font-weight:900;padding:1px 5px;border-radius:999px;border:1.5px solid #070B14;box-shadow:0 2px 8px rgba(0,0,0,0.5);white-space:nowrap">
-          🚲 ${dock.bikesAvailable}
+             style="display:inline-flex;align-items:center;gap:3px;background:${hasBikes ? "#84CC16" : "#475569"};color:#070B14;font-size:10px;font-weight:900;padding:2px 6px;border-radius:999px;border:1.5px solid #070B14;box-shadow:0 2px 8px rgba(0,0,0,0.55);white-space:nowrap">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>
+          <span>${dock.bikesAvailable}</span>
         </div>`;
       const marker = new maplibregl.Marker({ element: el })
         .setLngLat([dock.lon, dock.lat])
@@ -578,7 +607,11 @@ export function CorridorLiveMap({
       for (const c of buildEdgeCoords(e)) bounds.extend(c);
     }
     if (!bounds.isEmpty()) {
-      map.fitBounds(bounds, { padding: { top: 58, bottom: 52, left: 48, right: 48 }, maxZoom: 14.5, duration: 550 });
+      map.fitBounds(bounds, {
+        padding: { top: 82, bottom: 64, left: 60, right: 60 },
+        maxZoom: 14.2,
+        duration: 550,
+      });
     }
   };
 
@@ -664,6 +697,14 @@ export function CorridorLiveMap({
       <div className="pointer-events-none absolute bottom-2.5 left-2.5 hidden sm:flex items-center gap-2 rounded-xl border border-slate-800/90 bg-slate-950/80 px-2.5 py-1 text-[10px] text-slate-400 backdrop-blur-md">
         <span>Click any dashed branch to fork onto it · Click a hub to inspect</span>
       </div>
+
+      {mapError && (
+        <div className="pointer-events-none absolute inset-x-3 bottom-12 flex justify-center">
+          <div className="rounded-xl border border-rose-500/40 bg-rose-950/90 px-3 py-1.5 text-xs text-rose-200 shadow-lg backdrop-blur-md">
+            Map warning: {mapError}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

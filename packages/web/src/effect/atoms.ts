@@ -237,8 +237,22 @@ export const serverConfigBootstrapAtom = appRuntime
       const cfg = res.success;
       get.set(publicPresetsAtom, cfg.savedPresets);
       if (!hasLocalPlaceOverride) {
-        get.set(_originState, cfg.defaultOrigin);
-        get.set(_destState, cfg.defaultDestination);
+        const curOrig = get.once(_originState);
+        const curDest = get.once(_destState);
+        if (
+          curOrig.id !== cfg.defaultOrigin.id ||
+          curOrig.lat !== cfg.defaultOrigin.lat ||
+          curOrig.lon !== cfg.defaultOrigin.lon
+        ) {
+          get.set(_originState, cfg.defaultOrigin);
+        }
+        if (
+          curDest.id !== cfg.defaultDestination.id ||
+          curDest.lat !== cfg.defaultDestination.lat ||
+          curDest.lon !== cfg.defaultDestination.lon
+        ) {
+          get.set(_destState, cfg.defaultDestination);
+        }
       }
       return cfg;
     }),
@@ -596,7 +610,12 @@ function evaluateBranchAtNode(params: {
 
   // Scheduled transit branch at a DOWNSTREAM HUB -> dynamically evaluate transfer catchability
   // against the ACTUAL arrival time of the chosen incoming branch!
-  const transferWalkMeters = Math.max(40, edge.walkMeters || 120);
+  // Only count leading transfer walk BEFORE boarding (not final egress walk after alighting).
+  const leadingWalkMeters =
+    edge.legs[0]?.mode === "WALK" || edge.legs[0]?.mode === "RUN"
+      ? edge.legs[0].distanceMeters
+      : 0;
+  const transferWalkMeters = Math.max(35, leadingWalkMeters || 80);
   const baseSec = getModeTransferBaseSec(incomingEdge?.mode ?? "BUS", edge.mode, transferWalkMeters);
   const reqTransferSec = Math.round(baseSec * profile.transferPaceFactor);
   const effectiveArrivalMs = isLive ? Math.max(arrivalAtNodeMs, nowMs) : arrivalAtNodeMs;
@@ -817,6 +836,7 @@ export const sseSubscriptionAtom = Atom.readable<void>((get) => {
   let es: EventSource | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  let sawInitialEvent = false;
 
   const connect = () => {
     if (disposed) return;
@@ -835,6 +855,10 @@ export const sseSubscriptionAtom = Atom.readable<void>((get) => {
         );
         get.set(lastStreamEventAtom, parsed);
         get.set(sseStateAtom, "live");
+        if (!sawInitialEvent) {
+          sawInitialEvent = true;
+          return;
+        }
         // Refresh live vehicle positions on every SSE heartbeat/snapshot (every 15s)
         get.set(vehicleNonceAtom, get.once(vehicleNonceAtom) + 1);
         if (parsed.type === "snapshot" || parsed.type === "anomaly") {
