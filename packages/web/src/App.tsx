@@ -232,21 +232,36 @@ export function App() {
                 <h1 className="text-sm font-black tracking-tight text-white leading-none">
                   Transit Runner
                 </h1>
-                <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-slate-900 border border-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-300">
+                <span
+                  title={
+                    plan?.engineStats.localStopsCount
+                      ? `${plan.engineStats.localStopsCount.toLocaleString()} local GTFS stops · ${(plan.engineStats.localTripsCount ?? 0).toLocaleString()} trips · ${plan.engineStats.rtPatchedTrips ?? 0} live GTFS-RT patched${plan.engineStats.regionalTripsHydrated ? ` · ${plan.engineStats.regionalTripsHydrated} regional trips` : ""}`
+                      : undefined
+                  }
+                  className="hidden sm:inline-flex items-center gap-1 rounded-full bg-slate-900 border border-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-300"
+                >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
                       sseState === "live"
-                        ? "bg-emerald-400 animate-pulse"
+                        ? plan?.engineStats.engineMode === "emma-fallback"
+                          ? "bg-amber-400"
+                          : "bg-emerald-400 animate-pulse"
                         : sseState === "offline"
                           ? "bg-rose-400"
                           : "bg-amber-400"
                     }`}
                   />
-                  {sseState === "live"
-                    ? `LIVE${plan ? ` · ${plan.engineStats.computeMs}ms` : ""}`
-                    : sseState === "offline"
-                      ? "OFFLINE"
-                      : "SYNC"}
+                  {sseState === "offline"
+                    ? "OFFLINE"
+                    : plan?.engineStats.engineMode === "local-raptor"
+                      ? `LOCAL McRAPTOR · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                      : plan?.engineStats.engineMode === "local-raptor+regional"
+                        ? `McRAPTOR+REG · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                        : plan?.engineStats.engineMode === "emma-fallback"
+                          ? `FALLBACK · ${plan.engineStats.computeMs}ms`
+                          : sseState === "live"
+                            ? "LIVE"
+                            : "SYNC"}
                 </span>
                 {weather && (
                   <span className="hidden md:inline-flex items-center gap-1 text-[11px] text-slate-400">
@@ -615,7 +630,11 @@ export function App() {
                     {plan && (
                       <span className="text-[10px] font-mono text-slate-500 tabular-nums">
                         {plan.graph.nodes.length} nodes · {plan.graph.edges.length} branches ·{" "}
-                        {plan.engineStats.computeMs}ms
+                        {plan.engineStats.engineMode === "local-raptor"
+                          ? `local ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                          : plan.engineStats.engineMode === "local-raptor+regional"
+                            ? `local+reg ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                            : `${plan.engineStats.computeMs}ms`}
                       </span>
                     )}
                   </div>

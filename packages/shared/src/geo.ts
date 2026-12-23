@@ -150,3 +150,38 @@ export function decodePolyline(encoded: string, precision = 5): ReadonlyArray<re
   }
   return coords;
 }
+
+function encodeSignedNumber(num: number): string {
+  let sgn = num << 1;
+  if (num < 0) sgn = ~sgn;
+  let out = "";
+  while (sgn >= 0x20) {
+    out += String.fromCharCode((0x20 | (sgn & 0x1f)) + 63);
+    sgn >>= 5;
+  }
+  out += String.fromCharCode(sgn + 63);
+  return out;
+}
+
+/**
+ * Encodes GeoJSON-order [lon, lat] coordinates into a Google-encoded polyline (precision 5).
+ */
+export function encodePolyline(
+  coords: ReadonlyArray<readonly [number, number]>,
+  precision = 5,
+): string {
+  if (coords.length === 0) return "";
+  const factor = 10 ** precision;
+  let lastLat = 0;
+  let lastLon = 0;
+  let out = "";
+  for (let i = 0; i < coords.length; i++) {
+    const lon = Math.round(coords[i][0] * factor);
+    const lat = Math.round(coords[i][1] * factor);
+    out += encodeSignedNumber(lat - lastLat);
+    out += encodeSignedNumber(lon - lastLon);
+    lastLat = lat;
+    lastLon = lon;
+  }
+  return out;
+}

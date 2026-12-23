@@ -1,5 +1,6 @@
 import {
   DEFAULT_USER_PROFILE,
+  type EngineMode,
   type ForkRequest,
   type RoutePlanRequest,
   type RoutePlanResponse,
@@ -17,6 +18,9 @@ import { EmmaFeed, type RawEmmaItinerary } from "../feeds/emma.js";
 import { MavFeed } from "../feeds/mav.js";
 import type { BkkPrecisionEntry, MavFareInfo, NormalizedTrip } from "../feeds/types.js";
 import { WeatherFeed } from "../feeds/weather.js";
+import { runLocalMcRaptor } from "../raptor/mcraptor.js";
+import { RegionalHydrator, type RegionalTrip } from "../raptor/regional-hydrator.js";
+import { LocalTimetable } from "../raptor/timetable.js";
 import { buildHybridCorridorRoutes } from "./engine.js";
 import { compileJourneyGraph } from "./graph.js";
 
@@ -69,18 +73,52 @@ function parseBudapestLocalToEpochMs(isoLocal: string): {
   return { epochMs: approxUtc - offsetMin * 60_000, date, time };
 }
 
-interface CachedPlanBundle {
-  readonly rawItineraries: ReadonlyArray<RawEmmaItinerary>;
-  readonly bailoutTrips: ReadonlyArray<NormalizedTrip>;
+function regionalTripsToNormalized(trips: ReadonlyArray<RegionalTrip>): NormalizedTrip[] {
+  return trips.map((t): NormalizedTrip => ({
+    tripId: t.tripId,
+    displayLine: t.displayLine,
+    trainNumber: t.trainNumber,
+    mode: t.mode,
+    agencyName: t.agencyName,
+    headsign: t.headsign,
+    badgeBg: t.badgeBg,
+    badgeFg: t.badgeFg,
+    isInterCity: /^(IC|EC|RJ)\b/i.test(t.displayLine.trim()),
+    stops: t.stops.map((s) => ({
+      stopId: s.stopId,
+      parentStationId: s.stopId.startsWith("1:") ? s.stopId.replace(/_\d+$/, "") : null,
+      stopName: s.name,
+      lat: s.lat,
+      lon: s.lon,
+      platform: s.platformCode,
+      scheduledArrivalMs: s.schedArrEpochSec * 1000,
+      realtimeArrivalMs: s.rtArrEpochSec * 1000,
+      scheduledDepartureMs: s.schedDepEpochSec * 1000,
+      realtimeDepartureMs: s.rtDepEpochSec * 1000,
+      departureDelaySec: s.rtDepEpochSec - s.schedDepEpochSec,
+      arrivalDelaySec: s.rtArrEpochSec - s.schedArrEpochSec,
+      realTime: s.realTime,
+      dataSource: "emma" as const,
+    })),
+  }));
+}
+
+interface CachedEnrichmentBundle {
   readonly fares: ReadonlyMap<string, MavFareInfo>;
-  readonly bkkExtra: ReadonlyArray<BkkPrecisionEntry>;
   readonly cachedAtMs: number;
 }
 
 export const CorridorRouterLive: Layer.Layer<
   CorridorRouter,
   never,
-  CorridorState | EmmaFeed | BkkFeed | MavFeed | WeatherFeed | TelemetryDb
+  | CorridorState
+  | EmmaFeed
+  | BkkFeed
+  | MavFeed
+  | WeatherFeed
+  | TelemetryDb
+  | LocalTimetable
+  | RegionalHydrator
 > = Layer.effect(
   CorridorRouter,
   Effect.gen(function* () {
@@ -90,9 +128,11 @@ export const CorridorRouterLive: Layer.Layer<
     const mav = yield* MavFeed;
     const weather = yield* WeatherFeed;
     const telemetry = yield* TelemetryDb;
+    const localTimetable = yield* LocalTimetable;
+    const regionalHydrator = yield* RegionalHydrator;
 
-    // Short 25s cache for live mode / 90s cache for planned mode so profile slider tweaks re-score in <5ms!
-    const queryCache = new Map<string, CachedPlanBundle>();
+    // Cache MÁV ELVIRA fare lookups (fares rarely change within 2 min)
+    const fareCache = new Map<string, CachedEnrichmentBundle>();
 
     const plan: CorridorRouterShape["plan"] = (req) =>
       Effect.gen(function* () {
@@ -105,11 +145,17 @@ export const CorridorRouterLive: Layer.Layer<
           yield* state.setActiveCorridor(req.origin, req.destination);
         }
 
-        const snap = yield* state.getSnapshot();
+        const [snap, ltStatus] = yield* Effect.all([
+          state.getSnapshot(),
+          localTimetable.getStatus(),
+        ]);
+
         const isLive = req.mode === "live";
         const parsedTime =
           !isLive && req.targetTimeIso ? parseBudapestLocalToEpochMs(req.targetTimeIso) : null;
         const referenceTimeMs = parsedTime?.epochMs ?? nowMs;
+        const referenceEpochSec = Math.floor(referenceTimeMs / 1000);
+        const serviceDateCompact = formatBudapestYmd(referenceTimeMs).replaceAll("-", "");
 
         // Use GPS coords for planning when live & within 5km of origin
         const fromLat =
@@ -125,25 +171,78 @@ export const CorridorRouterLive: Layer.Layer<
             ? req.gps.lon
             : req.origin.lon;
 
-        const cacheKey = `${fromLat.toFixed(3)},${fromLon.toFixed(3)}->${req.destination.lat.toFixed(3)},${req.destination.lon.toFixed(3)}:${req.mode}:${parsedTime ? `${parsedTime.date}T${parsedTime.time.slice(0, 5)}` : "live"}:${profile.allowRunUnlocks ? 1 : 0}:hp=${profile.hasHungaryPass ? 1 : 0}:st=${profile.hasStudentCard ? 1 : 0}`;
-        const cacheTtlMs = isLive ? 22_000 : 90_000;
-        const cached = queryCache.get(cacheKey);
+        // ====================================================================
+        // PRIMARY ENGINE: 100% Local Pace- & Bubi-Aware McRAPTOR
+        // (Local BKK GTFS + Live BKK GTFS-RT + Raw Regional Timetables — NO EMMA plan()!)
+        // ====================================================================
+        const [tt, regionalBundle] = yield* Effect.all(
+          [
+            localTimetable.getTimetableForDate(serviceDateCompact),
+            regionalHydrator.hydrateCorridor({
+              origin: { ...req.origin, lat: fromLat, lon: fromLon },
+              destination: req.destination,
+              referenceEpochSec,
+              serviceDateCompact,
+              arriveBy: req.mode === "arrive",
+            }),
+          ],
+          { concurrency: 2 },
+        );
 
-        let rawItineraries: ReadonlyArray<RawEmmaItinerary>;
-        let bailoutTrips: ReadonlyArray<NormalizedTrip>;
-        let fares: ReadonlyMap<string, MavFareInfo>;
-        let bkkExtra: ReadonlyArray<BkkPrecisionEntry>;
+        let rawItineraries: RawEmmaItinerary[] = [];
+        let bailoutTrips: ReadonlyArray<NormalizedTrip> = [];
+        let bkkExtra: ReadonlyArray<BkkPrecisionEntry> = [];
+        let engineMode: EngineMode =
+          regionalBundle.trips.length > 0 ? "local-raptor+regional" : "local-raptor";
+        let raptorMs = 0;
 
-        if (cached && nowMs - cached.cachedAtMs < cacheTtlMs) {
-          rawItineraries = cached.rawItineraries;
-          bailoutTrips = cached.bailoutTrips;
-          fares = cached.fares;
-          bkkExtra = cached.bkkExtra;
-        } else {
-          // Run multi-speed EMMA planning (normal walk + jog/sprint Run-Unlock pass!)
+        if (tt || regionalBundle.trips.length > 0) {
+          const raptorOut = runLocalMcRaptor({
+            timetable: tt,
+            regionalTrips: regionalBundle.trips,
+            bubiStations: snap.bubiStations,
+            origin: req.origin,
+            destination: req.destination,
+            startLat: fromLat,
+            startLon: fromLon,
+            mode: req.mode,
+            referenceEpochSec,
+            profile,
+            gps: req.gps ?? null,
+          });
+          raptorMs = raptorOut.stats.raptorMs;
+
+          rawItineraries = raptorOut.itineraries.map((legs) => {
+            const sMs = legs[0]?.startTimeMs ?? referenceTimeMs;
+            const eMs = legs[legs.length - 1]?.endTimeMs ?? referenceTimeMs;
+            const walkDist = legs
+              .filter((l) => l.mode === "WALK" || l.mode === "RUN")
+              .reduce((acc, l) => acc + l.distanceMeters, 0);
+            return {
+              startTimeMs: sMs,
+              endTimeMs: eMs,
+              durationSec: Math.max(60, Math.round((eMs - sMs) / 1000)),
+              walkDistanceMeters: walkDist,
+              legs,
+            };
+          });
+
+          if (regionalBundle.trips.length > 0) {
+            bailoutTrips = regionalTripsToNormalized(regionalBundle.trips);
+          }
+        }
+
+        // ====================================================================
+        // SAFETY-NET FALLBACK (only during initial GTFS cold-download or exotic rural edge cases)
+        // ====================================================================
+        const hasMechanizedLocal = rawItineraries.some((it) =>
+          it.legs.some((l) => l.mode !== "WALK" && l.mode !== "RUN"),
+        );
+
+        if (!hasMechanizedLocal) {
+          engineMode = "emma-fallback";
           const baseWalkMps = Math.max(1.0, profile.walkSpeedKmh / 3.6);
           const runWalkMps = Math.max(baseWalkMps + 0.8, profile.jogSpeedKmh / 3.6);
-
           const planCalls = [
             emma
               .planMultimodal({
@@ -160,7 +259,6 @@ export const CorridorRouterLive: Layer.Layer<
               })
               .pipe(Effect.result),
           ];
-
           if (isLive && profile.allowRunUnlocks) {
             planCalls.push(
               emma
@@ -177,108 +275,85 @@ export const CorridorRouterLive: Layer.Layer<
                 .pipe(Effect.result),
             );
           }
-
           const planResults = yield* Effect.all(planCalls, { concurrency: 2 });
-          rawItineraries = planResults.flatMap((r) => (Result.isSuccess(r) ? r.success : []));
-
-          // Collect touched rail station pairs (for MÁV ELVIRA fares), interchange stations (for bailouts), and BKK stops (for BKK FUTÁR precision!)
-          const railPairs = new Set<string>();
-          const bailoutTargets: Array<{ id: string; isStation: boolean }> = [];
-          const bkkStopIds = new Set<string>();
-          const observedSamples: DelaySampleInput[] = [];
-
-          for (const it of rawItineraries) {
-            let transitIdx = 0;
-            for (const leg of it.legs) {
-              if (leg.mode === "WALK" || leg.mode === "RUN") continue;
-
-              if (leg.fromStopId?.startsWith("BKK:")) bkkStopIds.add(leg.fromStopId);
-
-              if (leg.mode === "RAIL") {
-                const fromCode = extractMavStationCode(leg.fromStopId);
-                const toCode = extractMavStationCode(leg.toStopId);
-                if (fromCode && toCode && fromCode !== toCode) {
-                  railPairs.add(`${fromCode}|${toCode}`);
-                }
-              }
-
-              if (transitIdx > 0 && leg.fromStopId) {
-                const isRail = leg.fromStopId.startsWith("1:");
-                const targetId = isRail ? leg.fromStopId.replace(/_\d+$/, "") : leg.fromStopId;
-                bailoutTargets.push({ id: targetId, isStation: isRail });
-              }
-
-              if (isLive && leg.realTime && leg.tripId && leg.fromStopId) {
-                observedSamples.push({
-                  tripId: leg.tripId,
-                  stopId: leg.fromStopId,
-                  serviceDay: formatBudapestYmd(leg.startTimeMs),
-                  line: leg.displayLine,
-                  agency: leg.agencyName ?? "Transit",
-                  mode: leg.mode,
-                  hourBucket: getBudapestHour(leg.startTimeMs),
-                  scheduledDepMs: leg.startTimeMs - leg.departureDelaySec * 1000,
-                  realtimeDepMs: leg.startTimeMs,
-                  delaySec: leg.departureDelaySec,
-                  observedAtMs: nowMs,
-                });
-              }
-
-              transitIdx += 1;
-            }
-          }
-
-          if (observedSamples.length > 0) {
-            yield* telemetry.recordDelaySamples(observedSamples).pipe(Effect.ignore);
-          }
-
-          // Fetch MÁV fares, bailout station departures, and missing BKK stop predictions concurrently!
-          const firstRailPair = [...railPairs][0]?.split("|");
-          const [fareRes, bailoutRes, bkkRes] = yield* Effect.all(
-            [
-              firstRailPair
-                ? mav
-                    .fetchFaresForPair(firstRailPair[0], firstRailPair[1], {
-                      when: new Date(referenceTimeMs),
-                      hasHungaryPass: profile.hasHungaryPass,
-                      hasStudentCard: profile.hasStudentCard,
-                    })
-                    .pipe(Effect.result)
-                : Effect.succeed(Result.succeed(new Map<string, MavFareInfo>() as ReadonlyMap<string, MavFareInfo>)),
-              bailoutTargets.length > 0
-                ? emma
-                    .fetchStationDepartures(bailoutTargets.slice(0, 6), {
-                      startTimeEpochSec: Math.floor(referenceTimeMs / 1000),
-                      timeRangeSec: 9000,
-                      count: 30,
-                    })
-                    .pipe(Effect.result)
-                : Effect.succeed(Result.succeed([] as ReadonlyArray<NormalizedTrip>)),
-              isLive && bkk.isEnabled && bkkStopIds.size > 0
-                ? bkk.fetchPrecisionForStops([...bkkStopIds]).pipe(Effect.result)
-                : Effect.succeed(Result.succeed({ entries: [] as ReadonlyArray<BkkPrecisionEntry>, alerts: [] })),
-            ],
-            { concurrency: 3 },
-          );
-
-          fares = Result.isSuccess(fareRes) ? fareRes.success : new Map();
-          bailoutTrips = Result.isSuccess(bailoutRes) ? bailoutRes.success : [];
-          bkkExtra = Result.isSuccess(bkkRes) ? bkkRes.success.entries : [];
-
-          queryCache.set(cacheKey, {
-            rawItineraries,
-            bailoutTrips,
-            fares,
-            bkkExtra,
-            cachedAtMs: nowMs,
-          });
-          if (queryCache.size > 24) {
-            const oldest = queryCache.keys().next().value;
-            if (oldest) queryCache.delete(oldest);
+          const fallbackItins = planResults.flatMap((r) => (Result.isSuccess(r) ? r.success : []));
+          if (fallbackItins.length > 0) {
+            rawItineraries = fallbackItins;
           }
         }
 
-        // Fetch weather for the exact requested origin/destination (10m cached)
+        // Collect rail pairs (for MÁV ELVIRA fares) + live delay samples for SQLite empirical telemetry
+        const railPairs = new Set<string>();
+        const bkkStopIds = new Set<string>();
+        const observedSamples: DelaySampleInput[] = [];
+
+        for (const it of rawItineraries) {
+          for (const leg of it.legs) {
+            if (leg.mode === "WALK" || leg.mode === "RUN") continue;
+            if (engineMode === "emma-fallback" && leg.fromStopId?.startsWith("BKK:")) {
+              bkkStopIds.add(leg.fromStopId);
+            }
+            if (leg.mode === "RAIL") {
+              const fromCode = extractMavStationCode(leg.fromStopId);
+              const toCode = extractMavStationCode(leg.toStopId);
+              if (fromCode && toCode && fromCode !== toCode) {
+                railPairs.add(`${fromCode}|${toCode}`);
+              }
+            }
+            if (isLive && leg.realTime && leg.tripId && leg.fromStopId) {
+              observedSamples.push({
+                tripId: leg.tripId,
+                stopId: leg.fromStopId,
+                serviceDay: formatBudapestYmd(leg.startTimeMs),
+                line: leg.displayLine,
+                agency: leg.agencyName ?? "Transit",
+                mode: leg.mode,
+                hourBucket: getBudapestHour(leg.startTimeMs),
+                scheduledDepMs: leg.startTimeMs - leg.departureDelaySec * 1000,
+                realtimeDepMs: leg.startTimeMs,
+                delaySec: leg.departureDelaySec,
+                observedAtMs: nowMs,
+              });
+            }
+          }
+        }
+
+        if (observedSamples.length > 0) {
+          yield* telemetry.recordDelaySamples(observedSamples).pipe(Effect.ignore);
+        }
+
+        // Fetch MÁV ELVIRA fares (only when route includes RAIL, cached 2m)
+        const firstRailPair = [...railPairs][0]?.split("|");
+        let fares: ReadonlyMap<string, MavFareInfo> = new Map();
+        if (firstRailPair) {
+          const fareKey = `${firstRailPair[0]}|${firstRailPair[1]}:${serviceDateCompact}:hp=${profile.hasHungaryPass ? 1 : 0}:st=${profile.hasStudentCard ? 1 : 0}`;
+          const fCached = fareCache.get(fareKey);
+          if (fCached && nowMs - fCached.cachedAtMs < 120_000) {
+            fares = fCached.fares;
+          } else {
+            const fareRes = yield* mav
+              .fetchFaresForPair(firstRailPair[0], firstRailPair[1], {
+                when: new Date(referenceTimeMs),
+                hasHungaryPass: profile.hasHungaryPass,
+                hasStudentCard: profile.hasStudentCard,
+              })
+              .pipe(Effect.result);
+            if (Result.isSuccess(fareRes)) {
+              fares = fareRes.success;
+              fareCache.set(fareKey, { fares, cachedAtMs: nowMs });
+            }
+          }
+        }
+
+        // Only poll per-stop BKK REST if we fell back to EMMA (local McRAPTOR already has live GTFS-RT!)
+        if (engineMode === "emma-fallback" && isLive && bkk.isEnabled && bkkStopIds.size > 0) {
+          const bkkRes = yield* bkk.fetchPrecisionForStops([...bkkStopIds]).pipe(Effect.result);
+          if (Result.isSuccess(bkkRes)) {
+            bkkExtra = bkkRes.success.entries;
+          }
+        }
+
+        // Fetch weather (10m cached — 0ms on cache hit)
         const weatherRes = yield* weather
           .fetchWeatherForPair(req.origin, req.destination)
           .pipe(Effect.result);
@@ -315,10 +390,14 @@ export const CorridorRouterLive: Layer.Layer<
           bailoutTrips,
           weather: currentWeather,
           getReliability: (line, stopId) => relCache.get(`${line}|${stopId ?? ""}`) ?? null,
+          baseSource: engineMode === "emma-fallback" ? "hybrid-engine" : "custom-engine",
         });
 
-        // Enrich any synthesized MOL Bubi legs with real OSRM street cycling polylines (cached in memory!)
-        const bubiPairs = new Map<string, { fromLat: number; fromLon: number; toLat: number; toLon: number }>();
+        // Enrich any synthesized/McRAPTOR MOL Bubi legs with cached OSRM street cycling polylines
+        const bubiPairs = new Map<
+          string,
+          { fromLat: number; fromLon: number; toLat: number; toLon: number }
+        >();
         for (const it of out.itineraries) {
           for (const leg of it.legs) {
             if (leg.mode === "BIKE_SHARE" && !leg.geometry) {
@@ -377,9 +456,15 @@ export const CorridorRouterLive: Layer.Layer<
             computeMs,
             tripsEvaluated: rawItineraries.length + bailoutTrips.length,
             candidatesGenerated: out.candidatesGenerated,
-            bkkOverlayTrips: out.bkkOverlayMatches,
+            bkkOverlayTrips: Math.max(out.bkkOverlayMatches, ltStatus.rtPatchedTrips),
             bubiConsidered: out.bubiConsidered,
             graphAgeSec: Math.round((nowMs - snap.updatedAtMs) / 1000),
+            engineMode,
+            raptorMs,
+            localStopsCount: ltStatus.stopsCount,
+            localTripsCount: ltStatus.tripsCount,
+            rtPatchedTrips: ltStatus.rtPatchedTrips,
+            regionalTripsHydrated: regionalBundle.trips.length,
           },
         };
       });

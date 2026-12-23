@@ -8,6 +8,7 @@ import { TelemetryDb } from "./db/telemetry.js";
 import { BkkFeed } from "./feeds/bkk.js";
 import { CorridorState, selectRelevantBubiDocks } from "./feeds/corridor-state.js";
 import { GeocodeService } from "./feeds/geocode.js";
+import { LocalTimetable } from "./raptor/timetable.js";
 import { CorridorRouter } from "./router/service.js";
 
 const textEncoder = new TextEncoder();
@@ -63,12 +64,29 @@ export const ApiRoutes = Layer.mergeAll(
     "/api/health",
     Effect.gen(function* () {
       const state = yield* CorridorState;
-      const snap = yield* state.getSnapshot();
+      const lt = yield* LocalTimetable;
+      const [snap, ltStatus] = yield* Effect.all([state.getSnapshot(), lt.getStatus()]);
       return HttpServerResponse.jsonUnsafe({
         ok: true,
         updatedAtMs: snap.updatedAtMs,
         vehicles: snap.vehicles.length,
         bubiStations: snap.bubiStations.length,
+        raptorReady: ltStatus.ready,
+        raptorStops: ltStatus.stopsCount,
+        raptorTrips: ltStatus.tripsCount,
+        raptorRtPatched: ltStatus.rtPatchedTrips,
+      });
+    }),
+  ),
+
+  HttpRouter.add(
+    "GET",
+    "/api/raptor/status",
+    Effect.gen(function* () {
+      const lt = yield* LocalTimetable;
+      const status = yield* lt.getStatus();
+      return HttpServerResponse.jsonUnsafe(status, {
+        headers: { "cache-control": "no-store" },
       });
     }),
   ),

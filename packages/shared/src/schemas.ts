@@ -329,6 +329,13 @@ export const RoutePlanRequestSchema = Schema.Struct({
 });
 export type RoutePlanRequest = typeof RoutePlanRequestSchema.Type;
 
+export const EngineModeSchema = Schema.Literals([
+  "local-raptor",
+  "local-raptor+regional",
+  "emma-fallback",
+]);
+export type EngineMode = typeof EngineModeSchema.Type;
+
 export const EngineStatsSchema = Schema.Struct({
   computeMs: Schema.Number,
   tripsEvaluated: Schema.Number,
@@ -336,6 +343,12 @@ export const EngineStatsSchema = Schema.Struct({
   bkkOverlayTrips: Schema.Number,
   bubiConsidered: Schema.Boolean,
   graphAgeSec: Schema.Number,
+  engineMode: Schema.optional(EngineModeSchema),
+  raptorMs: Schema.optional(Schema.Number),
+  localStopsCount: Schema.optional(Schema.Number),
+  localTripsCount: Schema.optional(Schema.Number),
+  rtPatchedTrips: Schema.optional(Schema.Number),
+  regionalTripsHydrated: Schema.optional(Schema.Number),
 });
 export type EngineStats = typeof EngineStatsSchema.Type;
 

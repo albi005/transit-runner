@@ -11,6 +11,8 @@ import { GeocodeServiceLive } from "./feeds/geocode.js";
 import { MavFeedLive } from "./feeds/mav.js";
 import { WeatherFeedLive } from "./feeds/weather.js";
 import { ApiRoutes } from "./http.js";
+import { RegionalHydratorLive } from "./raptor/regional-hydrator.js";
+import { LocalTimetableLive } from "./raptor/timetable.js";
 import { CorridorRouterLive } from "./router/service.js";
 
 const FeedsLayer = Layer.mergeAll(
@@ -19,22 +21,25 @@ const FeedsLayer = Layer.mergeAll(
   BubiFeedLive,
   MavFeedLive,
   WeatherFeedLive,
+  RegionalHydratorLive,
 );
 
 const GeocodeLayer = GeocodeServiceLive.pipe(Layer.provide(EmmaFeedLive));
 
-const CoreServicesLayer = CorridorRouterLive.pipe(
-  Layer.provideMerge(CorridorStateLive),
+const BaseStateLayer = CorridorStateLive.pipe(
+  Layer.provideMerge(LocalTimetableLive),
   Layer.provideMerge(TelemetryDbLive),
   Layer.provideMerge(GeocodeLayer),
   Layer.provideMerge(FeedsLayer),
 );
 
+const CoreServicesLayer = CorridorRouterLive.pipe(Layer.provideMerge(BaseStateLayer));
+
 const HttpServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* AppConfig;
     yield* Effect.logInfo(
-      `Starting Transit Runner (Bun) on http://${config.host}:${config.port} (BKK key: ${config.bkkApiKey ? "enabled" : "disabled"}, default: ${config.defaultOrigin.shortName} -> ${config.defaultDestination.shortName})`,
+      `Starting Transit Runner (Bun + Local McRAPTOR) on http://${config.host}:${config.port} (BKK key: ${config.bkkApiKey ? "enabled" : "disabled"}, default: ${config.defaultOrigin.shortName} -> ${config.defaultDestination.shortName})`,
     );
     return BunHttpServer.layer({
       hostname: config.host,

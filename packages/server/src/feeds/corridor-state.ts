@@ -17,6 +17,7 @@ import {
 import { Context, Duration, Effect, Layer, PubSub, Ref, Result, Schedule, Stream } from "effect";
 import { AppConfig } from "../config.js";
 import { type DelaySampleInput, TelemetryDb } from "../db/telemetry.js";
+import { LocalTimetable } from "../raptor/timetable.js";
 import { BkkFeed } from "./bkk.js";
 import { BubiFeed, type BubiStationRecord, findNearestBubiDocks } from "./bubi.js";
 import { EmmaFeed, type GeoBbox } from "./emma.js";
@@ -157,7 +158,7 @@ function buildStreamEvent(
 export const CorridorStateLive: Layer.Layer<
   CorridorState,
   never,
-  AppConfig | EmmaFeed | BkkFeed | BubiFeed | WeatherFeed | TelemetryDb
+  AppConfig | EmmaFeed | BkkFeed | BubiFeed | WeatherFeed | TelemetryDb | LocalTimetable
 > = Layer.effect(
   CorridorState,
   Effect.gen(function* () {
@@ -167,6 +168,7 @@ export const CorridorStateLive: Layer.Layer<
     const bubi = yield* BubiFeed;
     const weather = yield* WeatherFeed;
     const telemetry = yield* TelemetryDb;
+    const localTimetable = yield* LocalTimetable;
 
     const initialSnapshot: LiveCorridorSnapshot = {
       activeOrigin: config.defaultOrigin,
@@ -319,18 +321,19 @@ export const CorridorStateLive: Layer.Layer<
           ? snap.activeDestination
           : null;
 
-      const [emmaRes, bkkRes] = yield* Effect.all(
+      const [emmaRes, bkkRes, gtfsRtVehicles] = yield* Effect.all(
         [
           emma.fetchVehicles(bbox).pipe(Effect.result),
           bkk.isEnabled && bpAnchor
             ? bkk.fetchVehiclesNear(bpAnchor.lat, bpAnchor.lon).pipe(Effect.result)
             : Effect.succeed(Result.succeed([] as ReadonlyArray<VehicleMarker>)),
+          localTimetable.getGtfsRtVehicles(),
         ],
-        { concurrency: 2 },
+        { concurrency: 3 },
       );
       const latencyMs = Date.now() - started;
 
-      if (Result.isFailure(emmaRes) && Result.isFailure(bkkRes)) {
+      if (Result.isFailure(emmaRes) && Result.isFailure(bkkRes) && gtfsRtVehicles.length === 0) {
         yield* updateFeed("vehicle_radar", {
           status: "error",
           latencyMs,
@@ -342,6 +345,20 @@ export const CorridorStateLive: Layer.Layer<
       const mergedMap = new Map<string, VehicleMarker>();
       if (Result.isSuccess(emmaRes)) {
         for (const v of emmaRes.success) mergedMap.set(v.vehicleId, v);
+      }
+      for (const v of gtfsRtVehicles) {
+        if (
+          v.lat >= bbox.swLat &&
+          v.lat <= bbox.neLat &&
+          v.lon >= bbox.swLon &&
+          v.lon <= bbox.neLon
+        ) {
+          const prev = mergedMap.get(v.vehicleId);
+          mergedMap.set(v.vehicleId, {
+            ...v,
+            speedKmh: v.speedKmh ?? prev?.speedKmh ?? null,
+          });
+        }
       }
       if (Result.isSuccess(bkkRes)) {
         for (const v of bkkRes.success) {
@@ -556,11 +573,28 @@ export const CorridorStateLive: Layer.Layer<
         Effect.gen(function* () {
           const snap = yield* Ref.get(stateRef);
           const telemetrySamples = yield* telemetry.getTotalSampleCount();
+          const lt = yield* localTimetable.getStatus();
+          const localFeed: FeedHealth = {
+            name: `Local McRAPTOR GTFS (${lt.stopsCount} stops)`,
+            status: lt.ready ? "ok" : lt.booting ? "booting" : "error",
+            lastSuccessMs: lt.rtLastUpdatedMs ?? lt.compiledAtMs,
+            latencyMs: lt.ready ? 0 : null,
+            itemCount: lt.tripsCount,
+            error: lt.error,
+          };
+          const rtFeed: FeedHealth = {
+            name: "BKK GTFS-RT Protobuf Overlay",
+            status: lt.rtLastUpdatedMs ? "ok" : config.bkkApiKey ? "booting" : "disabled",
+            lastSuccessMs: lt.rtLastUpdatedMs,
+            latencyMs: null,
+            itemCount: lt.rtPatchedTrips,
+            error: null,
+          };
           return {
             updatedAtMs: snap.updatedAtMs,
             activeOrigin: snap.activeOrigin,
             activeDestination: snap.activeDestination,
-            feeds: Object.values(snap.feeds),
+            feeds: [localFeed, rtFeed, ...Object.values(snap.feeds)],
             weather: snap.weather,
             bubiDocks: selectRelevantBubiDocks(
               snap.bubiStations,
@@ -568,7 +602,7 @@ export const CorridorStateLive: Layer.Layer<
               snap.activeDestination,
             ),
             vehicleCount: snap.vehicles.length,
-            activeTripCount: snap.bkkOverlay.length,
+            activeTripCount: lt.ready ? lt.rtPatchedTrips || lt.tripsCount : snap.bkkOverlay.length,
             telemetrySamples,
             alerts: [...snap.bkkAlerts, ...snap.emmaAlerts],
             anomalies: snap.anomalies,

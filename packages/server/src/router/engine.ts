@@ -38,6 +38,7 @@ export interface HybridRouterContext {
   readonly bailoutTrips: ReadonlyArray<NormalizedTrip>;
   readonly weather: WeatherSnapshot | null;
   readonly getReliability: (line: string, stopId: string | null) => LineReliability | null;
+  readonly baseSource?: "custom-engine" | "hybrid-engine";
 }
 
 export interface HybridRouterOutput {
@@ -704,8 +705,9 @@ export function buildHybridCorridorRoutes(ctx: HybridRouterContext): HybridRoute
 
   const { variants: bubiVariants, bubiConsidered } = synthesizeBubiVariants(enrichedBase, ctx);
 
+  const baseSource = ctx.baseSource ?? "hybrid-engine";
   const allLegLists: Array<{ legs: CorridorLeg[]; source: "custom-engine" | "hybrid-engine" }> = [
-    ...enrichedBase.map((legs) => ({ legs, source: "hybrid-engine" as const })),
+    ...enrichedBase.map((legs) => ({ legs, source: baseSource })),
     ...bubiVariants.map((legs) => ({ legs, source: "custom-engine" as const })),
   ];
 
