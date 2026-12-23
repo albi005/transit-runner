@@ -481,7 +481,7 @@ export function App() {
                         </div>
                         <div className="text-[11px] text-lime-200/75 truncate">
                           {originBubi
-                            ? `${originBubi.bikesAvailable} bikes · ${originBubi.walkMeters}m to ${originBubi.name}`
+                            ? `${originBubi.bikesAvailable} ${originBubi.bikesAvailable === 1 ? "bike" : "bikes"} · ${originBubi.walkMeters}m to ${originBubi.name}`
                             : "Live bike-share connection"}
                         </div>
                       </div>

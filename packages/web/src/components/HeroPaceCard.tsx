@@ -188,8 +188,8 @@ export function HeroPaceCard({
         )}
       </div>
 
-      {/* Visual Speed Gauge */}
-      {isLive && pace.urgency !== "missed" && (
+      {/* Visual Speed Gauge (only for scheduled departures) */}
+      {isLive && pace.urgency !== "missed" && pace.timeUntilDepartureSec > 0 && (
         <div className="mt-4">
           <div className="flex justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
             {pace.isBubiFirst ? (
@@ -252,19 +252,19 @@ export function HeroPaceCard({
       <div className="mt-3 pt-3 border-t border-white/10 flex flex-wrap items-center gap-2 text-xs">
         <span
           className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold ${
-            relPct >= 86
+            itinerary.transfers === 0 || relPct >= 86
               ? "bg-emerald-500/15 text-emerald-300"
               : relPct >= 68
                 ? "bg-amber-500/15 text-amber-300"
                 : "bg-rose-500/15 text-rose-300"
           }`}
         >
-          {relPct >= 86 ? (
+          {itinerary.transfers === 0 || relPct >= 86 ? (
             <ShieldCheck className="w-3.5 h-3.5" />
           ) : (
             <ShieldAlert className="w-3.5 h-3.5" />
           )}
-          {relPct}% transfer confidence
+          {itinerary.transfers === 0 ? "Direct · No transfers" : `${relPct}% transfer confidence`}
         </span>
 
         {itinerary.fareHuf !== null && (

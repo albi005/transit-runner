@@ -85,6 +85,39 @@ export function evaluatePace(
     };
   }
 
+  // On-demand Direct MOL Bubi (no scheduled transit departure to catch!)
+  if (isBubiFirst && !firstTransit) {
+    const bubiLeg = firstNonWalk;
+    const walkToDock =
+      isLiveMode && liveGps
+        ? Math.max(15, estimateUrbanWalkMeters(liveGps.lat, liveGps.lon, bubiLeg.fromLat, bubiLeg.fromLon))
+        : bubiLeg.bubi?.walkToDockMeters ?? initialWalk?.distanceMeters ?? 50;
+    const bikes = bubiLeg.bubi?.originBikesAvailable ?? 0;
+    const docks = bubiLeg.bubi?.destDocksAvailable ?? 0;
+    const bikeWord = bikes === 1 ? "bike" : "bikes";
+    const dockWord = docks === 1 ? "free dock" : "free docks";
+
+    return {
+      urgency: isLiveMode ? "chill" : "planned",
+      headline: isLiveMode
+        ? `BUBI READY · Leave anytime`
+        : `BUBI · Leave ${formatBudapestTime(itinerary.startTimeMs)}`,
+      subtext: `${formatMeters(walkToDock)} to ${bubiLeg.fromName} (${bikes} ${bikeWord}) → ${Math.round(bubiLeg.durationSec / 60)}m ride · ${docks} ${dockWord} at dest`,
+      requiredKmh: profile.walkSpeedKmh,
+      paceMinPerKm: null,
+      distanceMeters: walkToDock,
+      timeUntilDepartureSec: 0,
+      bufferSec: 0,
+      usedGps: isLiveMode && liveGps !== null,
+      isBubiFirst: true,
+      targetStopName: bubiLeg.fromName,
+      targetLineName: "MOL Bubi (On-Demand)",
+      targetPlatform: null,
+      delayBonusNote,
+      tightTransferNote,
+    };
+  }
+
   // If first mechanized leg is Bubi -> Rail, compute pace to reach the train via Bubi!
   if (isBubiFirst && firstTransit) {
     const bubiLeg = firstNonWalk;

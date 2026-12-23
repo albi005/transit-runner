@@ -158,13 +158,15 @@ export function RouteCard({
           <div className="flex flex-col items-end gap-1 shrink-0">
             <span className={`rounded-lg px-2 py-0.5 text-xs font-bold tabular-nums ${urgencyChip}`}>
               {isLive
-                ? pace.urgency === "chill"
-                  ? `in ${formatCountdown(pace.timeUntilDepartureSec)}`
-                  : pace.urgency === "missed"
-                    ? "Missed"
-                    : pace.isBubiFirst
-                      ? `Bubi ${pace.requiredKmh.toFixed(0)} km/h`
-                      : `${pace.requiredKmh.toFixed(1)} km/h`
+                ? pace.timeUntilDepartureSec <= 0 && pace.urgency !== "missed"
+                  ? "On demand"
+                  : pace.urgency === "chill"
+                    ? `in ${formatCountdown(pace.timeUntilDepartureSec)}`
+                    : pace.urgency === "missed"
+                      ? "Missed"
+                      : pace.isBubiFirst
+                        ? `Bubi ${pace.requiredKmh.toFixed(0)} km/h`
+                        : `${pace.requiredKmh.toFixed(1)} km/h`
                 : `Leave ${formatBudapestTime(itinerary.startTimeMs)}`}
             </span>
 
@@ -322,8 +324,11 @@ export function RouteCard({
                     )}
                     {leg.bubi && (
                       <span className="text-lime-300 font-medium">
-                        {leg.bubi.originBikesAvailable} bikes at {leg.bubi.originDockName} ·{" "}
-                        {leg.bubi.destDocksAvailable} free docks at {leg.bubi.destDockName}
+                        {leg.bubi.originBikesAvailable}{" "}
+                        {leg.bubi.originBikesAvailable === 1 ? "bike" : "bikes"} at{" "}
+                        {leg.bubi.originDockName} · {leg.bubi.destDocksAvailable}{" "}
+                        {leg.bubi.destDocksAvailable === 1 ? "free dock" : "free docks"} at{" "}
+                        {leg.bubi.destDockName}
                       </span>
                     )}
                     {leg.liveVehicle && (
