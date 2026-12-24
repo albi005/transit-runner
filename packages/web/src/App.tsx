@@ -253,15 +253,21 @@ export function App() {
                   />
                   {sseState === "offline"
                     ? "OFFLINE"
-                    : plan?.engineStats.engineMode === "local-raptor"
-                      ? `LOCAL McRAPTOR · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
-                      : plan?.engineStats.engineMode === "local-raptor+regional"
-                        ? `McRAPTOR+REG · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
-                        : plan?.engineStats.engineMode === "emma-fallback"
-                          ? `FALLBACK · ${plan.engineStats.computeMs}ms`
-                          : sseState === "live"
-                            ? "LIVE"
-                            : "SYNC"}
+                    : plan?.engineStats.engineMode === "rust-raptor-cached"
+                      ? `RUST CACHE · ${plan.engineStats.computeMs}ms`
+                      : plan?.engineStats.engineMode === "rust-raptor"
+                        ? `RUST McRAPTOR · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                        : plan?.engineStats.engineMode === "rust-raptor+regional"
+                          ? `RUST+REG · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                          : plan?.engineStats.engineMode === "local-raptor"
+                            ? `LOCAL McRAPTOR · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                            : plan?.engineStats.engineMode === "local-raptor+regional"
+                              ? `McRAPTOR+REG · ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                              : plan?.engineStats.engineMode === "emma-fallback"
+                                ? `FALLBACK · ${plan.engineStats.computeMs}ms`
+                                : sseState === "live"
+                                  ? "LIVE"
+                                  : "SYNC"}
                 </span>
                 {weather && (
                   <span className="hidden md:inline-flex items-center gap-1 text-[11px] text-slate-400">
@@ -630,11 +636,17 @@ export function App() {
                     {plan && (
                       <span className="text-[10px] font-mono text-slate-500 tabular-nums">
                         {plan.graph.nodes.length} nodes · {plan.graph.edges.length} branches ·{" "}
-                        {plan.engineStats.engineMode === "local-raptor"
-                          ? `local ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
-                          : plan.engineStats.engineMode === "local-raptor+regional"
-                            ? `local+reg ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
-                            : `${plan.engineStats.computeMs}ms`}
+                        {plan.engineStats.engineMode === "rust-raptor-cached"
+                          ? `cached ${plan.engineStats.computeMs}ms`
+                          : plan.engineStats.engineMode === "rust-raptor"
+                            ? `rust ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                            : plan.engineStats.engineMode === "rust-raptor+regional"
+                              ? `rust+reg ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                              : plan.engineStats.engineMode === "local-raptor"
+                                ? `local ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                                : plan.engineStats.engineMode === "local-raptor+regional"
+                                  ? `local+reg ${plan.engineStats.raptorMs ?? plan.engineStats.computeMs}ms`
+                                  : `${plan.engineStats.computeMs}ms`}
                       </span>
                     )}
                   </div>

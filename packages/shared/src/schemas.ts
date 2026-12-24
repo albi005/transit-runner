@@ -330,6 +330,9 @@ export const RoutePlanRequestSchema = Schema.Struct({
 export type RoutePlanRequest = typeof RoutePlanRequestSchema.Type;
 
 export const EngineModeSchema = Schema.Literals([
+  "rust-raptor",
+  "rust-raptor+regional",
+  "rust-raptor-cached",
   "local-raptor",
   "local-raptor+regional",
   "emma-fallback",

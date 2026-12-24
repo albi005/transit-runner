@@ -26,6 +26,7 @@ import {
   decodeGtfsRtVehiclePositions,
   gtfsRtVehiclesToMarkers,
 } from "./gtfs-rt.js";
+import { RustRaptor } from "./rust-bridge.js";
 import { parseCsvLine, readZipDirectory, streamZipLines } from "./zip-stream.js";
 
 const BKK_GTFS_URL = "https://go.bkk.hu/api/static/v1/public-gtfs/budapest_gtfs.zip";
@@ -1087,10 +1088,11 @@ function pruneOldCaches(gtfsDir: string, keepFile: string): void {
 // Effect 4 Service Layer
 // ============================================================================
 
-export const LocalTimetableLive: Layer.Layer<LocalTimetable, never, AppConfig> = Layer.effect(
+export const LocalTimetableLive: Layer.Layer<LocalTimetable, never, AppConfig | RustRaptor> = Layer.effect(
   LocalTimetable,
   Effect.gen(function* () {
     const config = yield* AppConfig;
+    const rustRaptor = yield* RustRaptor;
     const gtfsDir = join(config.dataDir, "gtfs");
 
     const timetableRef = yield* Ref.make<RaptorTimetable | null>(null);
@@ -1159,6 +1161,7 @@ export const LocalTimetableLive: Layer.Layer<LocalTimetable, never, AppConfig> =
       const { tt, fromDiskCache } = loaded.success;
       const elapsedMs = Math.round(performance.now() - t0);
       yield* Ref.set(timetableRef, tt);
+      yield* rustRaptor.syncBaseTimetable(tt);
       yield* Ref.update(statusRef, (s) => ({
         ...s,
         ready: true,
@@ -1212,6 +1215,7 @@ export const LocalTimetableLive: Layer.Layer<LocalTimetable, never, AppConfig> =
 
       const { updates, positions } = res.success;
       const patched = applyGtfsRtUpdatesInPlace(tt, updates);
+      yield* rustRaptor.syncRtDelta(tt);
 
       const routeLookup = new Map<string, { shortName: string; mode: string }>();
       for (const r of tt.routesById.values()) {

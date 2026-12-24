@@ -17,6 +17,7 @@ import {
 import { Context, Duration, Effect, Layer, PubSub, Ref, Result, Schedule, Stream } from "effect";
 import { AppConfig } from "../config.js";
 import { type DelaySampleInput, TelemetryDb } from "../db/telemetry.js";
+import { RustRaptor } from "../raptor/rust-bridge.js";
 import { LocalTimetable } from "../raptor/timetable.js";
 import { BkkFeed } from "./bkk.js";
 import { BubiFeed, type BubiStationRecord, findNearestBubiDocks } from "./bubi.js";
@@ -158,7 +159,7 @@ function buildStreamEvent(
 export const CorridorStateLive: Layer.Layer<
   CorridorState,
   never,
-  AppConfig | EmmaFeed | BkkFeed | BubiFeed | WeatherFeed | TelemetryDb | LocalTimetable
+  AppConfig | EmmaFeed | BkkFeed | BubiFeed | WeatherFeed | TelemetryDb | LocalTimetable | RustRaptor
 > = Layer.effect(
   CorridorState,
   Effect.gen(function* () {
@@ -169,6 +170,7 @@ export const CorridorStateLive: Layer.Layer<
     const weather = yield* WeatherFeed;
     const telemetry = yield* TelemetryDb;
     const localTimetable = yield* LocalTimetable;
+    const rustRaptor = yield* RustRaptor;
 
     const initialSnapshot: LiveCorridorSnapshot = {
       activeOrigin: config.defaultOrigin,
@@ -469,6 +471,7 @@ export const CorridorStateLive: Layer.Layer<
         yield* updateFeed("mol_bubi", { status: "error", latencyMs, error: res.failure.message });
         return;
       }
+      yield* rustRaptor.syncBubiDocks(res.success);
       yield* updateFeed(
         "mol_bubi",
         {
@@ -574,8 +577,11 @@ export const CorridorStateLive: Layer.Layer<
           const snap = yield* Ref.get(stateRef);
           const telemetrySamples = yield* telemetry.getTotalSampleCount();
           const lt = yield* localTimetable.getStatus();
+          const rustActive = yield* rustRaptor.isAvailable();
           const localFeed: FeedHealth = {
-            name: `Local McRAPTOR GTFS (${lt.stopsCount} stops)`,
+            name: rustActive
+              ? `Rust #![forbid(unsafe)] McRAPTOR (${lt.stopsCount} stops)`
+              : `Local McRAPTOR GTFS (${lt.stopsCount} stops)`,
             status: lt.ready ? "ok" : lt.booting ? "booting" : "error",
             lastSuccessMs: lt.rtLastUpdatedMs ?? lt.compiledAtMs,
             latencyMs: lt.ready ? 0 : null,

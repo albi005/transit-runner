@@ -1,5 +1,5 @@
 {
-  description = "Real-time multimodal transit router & Run-O-Meter for Hungary (Effect 4 + React 19 + Bun + SQLite)";
+  description = "Real-time multimodal transit router & Run-O-Meter for Hungary (Effect 4 + React 19 + Bun + Safe Rust McRAPTOR + SQLite)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,6 +13,29 @@
       bun = pkgs.bun;
 
       src = pkgs.lib.cleanSource ./.;
+
+      # Zero-crate, #![forbid(unsafe_code)] native Rust McRAPTOR binary
+      raptorRs = pkgs.stdenv.mkDerivation {
+        pname = "transit-raptor";
+        version = "2.0.0-${self.shortRev or "dirty"}";
+        src = pkgs.lib.cleanSource ./packages/raptor-rs;
+
+        nativeBuildInputs = [ pkgs.rustc ];
+
+        buildPhase = ''
+          runHook preBuild
+          rustc --edition=2021 -C opt-level=3 -C lto=thin -C codegen-units=1 -C strip=symbols \
+            src/main.rs -o transit-raptor
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p $out/bin
+          cp transit-raptor $out/bin/transit-raptor
+          runHook postInstall
+        '';
+      };
 
       bunDeps = pkgs.stdenvNoCC.mkDerivation {
         pname = "transit-runner-bun-deps";
@@ -94,6 +117,7 @@
           makeWrapper ${bun}/bin/bun $out/bin/transit-runner \
             --add-flags "$out/lib/transit-runner/server/dist/main.js" \
             --set STATIC_DIR "$out/lib/transit-runner/web/dist" \
+            --set RAPTOR_BIN "${raptorRs}/bin/transit-raptor" \
             --set NODE_ENV "production"
 
           runHook postInstall
@@ -105,12 +129,14 @@
     {
       packages.${system} = {
         default = transit-runner;
-        inherit transit-runner;
+        inherit transit-runner raptorRs;
       };
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           bun
+          pkgs.rustc
+          pkgs.cargo
         ];
       };
     };

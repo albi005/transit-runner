@@ -20,6 +20,7 @@ import type { BkkPrecisionEntry, MavFareInfo, NormalizedTrip } from "../feeds/ty
 import { WeatherFeed } from "../feeds/weather.js";
 import { runLocalMcRaptor } from "../raptor/mcraptor.js";
 import { RegionalHydrator, type RegionalTrip } from "../raptor/regional-hydrator.js";
+import { RustRaptor } from "../raptor/rust-bridge.js";
 import { LocalTimetable } from "../raptor/timetable.js";
 import { buildHybridCorridorRoutes } from "./engine.js";
 import { compileJourneyGraph } from "./graph.js";
@@ -103,8 +104,25 @@ function regionalTripsToNormalized(trips: ReadonlyArray<RegionalTrip>): Normaliz
   }));
 }
 
-interface CachedEnrichmentBundle {
+interface CachedFareBundle {
   readonly fares: ReadonlyMap<string, MavFareInfo>;
+  readonly cachedAtMs: number;
+}
+
+/**
+ * Delta-invalidated raw McRAPTOR cache entry:
+ * Stays valid across live 15s GTFS-RT ticks unless one of `touchedRoutes`
+ * actually shifted by >= 15s (or Bubi docks changed when Bubi is used)!
+ */
+interface CachedRaptorPaths {
+  readonly rawItineraries: ReadonlyArray<RawEmmaItinerary>;
+  readonly bailoutTrips: ReadonlyArray<NormalizedTrip>;
+  readonly regionalTripsCount: number;
+  readonly touchedRoutes: ReadonlyArray<number>;
+  readonly rtVersion: number;
+  readonly bubiVersion: number;
+  readonly usesBubi: boolean;
+  readonly baseEngineMode: EngineMode;
   readonly cachedAtMs: number;
 }
 
@@ -119,6 +137,7 @@ export const CorridorRouterLive: Layer.Layer<
   | TelemetryDb
   | LocalTimetable
   | RegionalHydrator
+  | RustRaptor
 > = Layer.effect(
   CorridorRouter,
   Effect.gen(function* () {
@@ -130,9 +149,10 @@ export const CorridorRouterLive: Layer.Layer<
     const telemetry = yield* TelemetryDb;
     const localTimetable = yield* LocalTimetable;
     const regionalHydrator = yield* RegionalHydrator;
+    const rustRaptor = yield* RustRaptor;
 
-    // Cache MÁV ELVIRA fare lookups (fares rarely change within 2 min)
-    const fareCache = new Map<string, CachedEnrichmentBundle>();
+    const fareCache = new Map<string, CachedFareBundle>();
+    const raptorCache = new Map<string, CachedRaptorPaths>();
 
     const plan: CorridorRouterShape["plan"] = (req) =>
       Effect.gen(function* () {
@@ -140,14 +160,15 @@ export const CorridorRouterLive: Layer.Layer<
         const nowMs = Date.now();
         const profile = req.profile ?? DEFAULT_USER_PROFILE;
 
-        // Track active corridor for background radar/telemetry
         if (req.mode === "live") {
           yield* state.setActiveCorridor(req.origin, req.destination);
         }
 
-        const [snap, ltStatus] = yield* Effect.all([
+        const [snap, ltStatus, curRtVer, curBubiVer] = yield* Effect.all([
           state.getSnapshot(),
           localTimetable.getStatus(),
+          rustRaptor.getRtVersion(),
+          rustRaptor.getBubiVersion(),
         ]);
 
         const isLive = req.mode === "live";
@@ -157,7 +178,6 @@ export const CorridorRouterLive: Layer.Layer<
         const referenceEpochSec = Math.floor(referenceTimeMs / 1000);
         const serviceDateCompact = formatBudapestYmd(referenceTimeMs).replaceAll("-", "");
 
-        // Use GPS coords for planning when live & within 5km of origin
         const fromLat =
           isLive &&
           req.gps &&
@@ -171,114 +191,200 @@ export const CorridorRouterLive: Layer.Layer<
             ? req.gps.lon
             : req.origin.lon;
 
-        // ====================================================================
-        // PRIMARY ENGINE: 100% Local Pace- & Bubi-Aware McRAPTOR
-        // (Local BKK GTFS + Live BKK GTFS-RT + Raw Regional Timetables — NO EMMA plan()!)
-        // ====================================================================
-        const [tt, regionalBundle] = yield* Effect.all(
-          [
-            localTimetable.getTimetableForDate(serviceDateCompact),
-            regionalHydrator.hydrateCorridor({
-              origin: { ...req.origin, lat: fromLat, lon: fromLon },
-              destination: req.destination,
-              referenceEpochSec,
-              serviceDateCompact,
-              arriveBy: req.mode === "arrive",
-            }),
-          ],
-          { concurrency: 2 },
-        );
+        // Cache key excludes fare/pass/rain preferences so toggling HU Pass / Student / Rain Shield
+        // re-scores cached paths in < 1 ms without re-running McRAPTOR!
+        const timeBucket = isLive
+          ? Math.floor(referenceEpochSec / 30)
+          : Math.floor(referenceEpochSec / 60);
+        const raptorCacheKey = `${fromLat.toFixed(3)},${fromLon.toFixed(3)}->${req.destination.lat.toFixed(3)},${req.destination.lon.toFixed(3)}:${req.mode}:${timeBucket}:w=${profile.walkSpeedKmh}:j=${profile.jogSpeedKmh}:s=${profile.maxSprintKmh}:b=${profile.bikeSpeedKmh}:tp=${profile.transferPaceFactor}:ab=${profile.allowBubi ? 1 : 0}:ar=${profile.allowRunUnlocks ? 1 : 0}`;
 
-        let rawItineraries: RawEmmaItinerary[] = [];
+        const cachedPaths = raptorCache.get(raptorCacheKey);
+        const maxAgeMs = isLive ? 45_000 : 300_000;
+        const isCacheValid =
+          cachedPaths !== undefined &&
+          nowMs - cachedPaths.cachedAtMs < maxAgeMs &&
+          (!cachedPaths.usesBubi || cachedPaths.bubiVersion === curBubiVer) &&
+          cachedPaths.touchedRoutes.every(
+            (rIdx) => rustRaptor.getRouteVersion(rIdx) <= cachedPaths.rtVersion,
+          );
+
+        let rawItineraries: ReadonlyArray<RawEmmaItinerary> = [];
         let bailoutTrips: ReadonlyArray<NormalizedTrip> = [];
         let bkkExtra: ReadonlyArray<BkkPrecisionEntry> = [];
-        let engineMode: EngineMode =
-          regionalBundle.trips.length > 0 ? "local-raptor+regional" : "local-raptor";
+        let engineMode: EngineMode = "local-raptor";
         let raptorMs = 0;
+        let regionalTripsCount = 0;
 
-        if (tt || regionalBundle.trips.length > 0) {
-          const raptorOut = runLocalMcRaptor({
-            timetable: tt,
-            regionalTrips: regionalBundle.trips,
-            bubiStations: snap.bubiStations,
-            origin: req.origin,
-            destination: req.destination,
-            startLat: fromLat,
-            startLon: fromLon,
-            mode: req.mode,
-            referenceEpochSec,
-            profile,
-            gps: req.gps ?? null,
-          });
-          raptorMs = raptorOut.stats.raptorMs;
+        if (isCacheValid && cachedPaths) {
+          rawItineraries = cachedPaths.rawItineraries;
+          bailoutTrips = cachedPaths.bailoutTrips;
+          regionalTripsCount = cachedPaths.regionalTripsCount;
+          engineMode =
+            cachedPaths.baseEngineMode === "rust-raptor" ||
+            cachedPaths.baseEngineMode === "rust-raptor+regional"
+              ? "rust-raptor-cached"
+              : cachedPaths.baseEngineMode;
+          raptorMs = 0;
+        } else {
+          const [tt, regionalBundle] = yield* Effect.all(
+            [
+              localTimetable.getTimetableForDate(serviceDateCompact),
+              regionalHydrator.hydrateCorridor({
+                origin: { ...req.origin, lat: fromLat, lon: fromLon },
+                destination: req.destination,
+                referenceEpochSec,
+                serviceDateCompact,
+                arriveBy: req.mode === "arrive",
+              }),
+            ],
+            { concurrency: 2 },
+          );
 
-          rawItineraries = raptorOut.itineraries.map((legs) => {
-            const sMs = legs[0]?.startTimeMs ?? referenceTimeMs;
-            const eMs = legs[legs.length - 1]?.endTimeMs ?? referenceTimeMs;
-            const walkDist = legs
-              .filter((l) => l.mode === "WALK" || l.mode === "RUN")
-              .reduce((acc, l) => acc + l.distanceMeters, 0);
-            return {
-              startTimeMs: sMs,
-              endTimeMs: eMs,
-              durationSec: Math.max(60, Math.round((eMs - sMs) / 1000)),
-              walkDistanceMeters: walkDist,
-              legs,
-            };
-          });
+          regionalTripsCount = regionalBundle.trips.length;
+          let touchedRoutes: ReadonlyArray<number> = [];
+          let resultRtVer = curRtVer;
 
-          if (regionalBundle.trips.length > 0) {
+          // 1. PRIMARY: Zero-unsafe Native Rust McRAPTOR Engine
+          if (tt) {
+            const rustOut = yield* rustRaptor.query({
+              timetable: tt,
+              regionalTrips: regionalBundle.trips,
+              origin: req.origin,
+              destination: req.destination,
+              startLat: fromLat,
+              startLon: fromLon,
+              mode: req.mode,
+              referenceEpochSec,
+              profile,
+            });
+
+            if (rustOut && rustOut.itineraries.length > 0) {
+              engineMode =
+                regionalTripsCount > 0 ? "rust-raptor+regional" : "rust-raptor";
+              raptorMs = rustOut.raptorMs;
+              touchedRoutes = rustOut.touchedRoutes;
+              resultRtVer = rustOut.rtVersion;
+              rawItineraries = rustOut.itineraries.map((legs) => {
+                const sMs = legs[0]?.startTimeMs ?? referenceTimeMs;
+                const eMs = legs[legs.length - 1]?.endTimeMs ?? referenceTimeMs;
+                const walkDist = legs
+                  .filter((l) => l.mode === "WALK" || l.mode === "RUN")
+                  .reduce((acc, l) => acc + l.distanceMeters, 0);
+                return {
+                  startTimeMs: sMs,
+                  endTimeMs: eMs,
+                  durationSec: Math.max(60, Math.round((eMs - sMs) / 1000)),
+                  walkDistanceMeters: walkDist,
+                  legs,
+                };
+              });
+            }
+          }
+
+          // 2. SECONDARY: TypeScript Local McRAPTOR (if Rust binary absent or tt null)
+          if (rawItineraries.length === 0 && (tt || regionalTripsCount > 0)) {
+            engineMode =
+              regionalTripsCount > 0 ? "local-raptor+regional" : "local-raptor";
+            const raptorOut = runLocalMcRaptor({
+              timetable: tt,
+              regionalTrips: regionalBundle.trips,
+              bubiStations: snap.bubiStations,
+              origin: req.origin,
+              destination: req.destination,
+              startLat: fromLat,
+              startLon: fromLon,
+              mode: req.mode,
+              referenceEpochSec,
+              profile,
+              gps: req.gps ?? null,
+            });
+            raptorMs = raptorOut.stats.raptorMs;
+            rawItineraries = raptorOut.itineraries.map((legs) => {
+              const sMs = legs[0]?.startTimeMs ?? referenceTimeMs;
+              const eMs = legs[legs.length - 1]?.endTimeMs ?? referenceTimeMs;
+              const walkDist = legs
+                .filter((l) => l.mode === "WALK" || l.mode === "RUN")
+                .reduce((acc, l) => acc + l.distanceMeters, 0);
+              return {
+                startTimeMs: sMs,
+                endTimeMs: eMs,
+                durationSec: Math.max(60, Math.round((eMs - sMs) / 1000)),
+                walkDistanceMeters: walkDist,
+                legs,
+              };
+            });
+          }
+
+          if (regionalTripsCount > 0) {
             bailoutTrips = regionalTripsToNormalized(regionalBundle.trips);
           }
-        }
 
-        // ====================================================================
-        // SAFETY-NET FALLBACK (only during initial GTFS cold-download or exotic rural edge cases)
-        // ====================================================================
-        const hasMechanizedLocal = rawItineraries.some((it) =>
-          it.legs.some((l) => l.mode !== "WALK" && l.mode !== "RUN"),
-        );
+          // 3. SAFETY-NET FALLBACK: EMMA plan() only if local engines returned 0 mechanized paths
+          const hasMechanizedLocal = rawItineraries.some((it) =>
+            it.legs.some((l) => l.mode !== "WALK" && l.mode !== "RUN"),
+          );
 
-        if (!hasMechanizedLocal) {
-          engineMode = "emma-fallback";
-          const baseWalkMps = Math.max(1.0, profile.walkSpeedKmh / 3.6);
-          const runWalkMps = Math.max(baseWalkMps + 0.8, profile.jogSpeedKmh / 3.6);
-          const planCalls = [
-            emma
-              .planMultimodal({
-                fromLat,
-                fromLon,
-                toLat: req.destination.lat,
-                toLon: req.destination.lon,
-                date: parsedTime?.date,
-                time: parsedTime?.time,
-                arriveBy: req.mode === "arrive",
-                numItineraries: 9,
-                walkSpeedMps: baseWalkMps,
-                minTransferTimeSec: Math.round(120 * profile.transferPaceFactor),
-              })
-              .pipe(Effect.result),
-          ];
-          if (isLive && profile.allowRunUnlocks) {
-            planCalls.push(
+          if (!hasMechanizedLocal) {
+            engineMode = "emma-fallback";
+            const baseWalkMps = Math.max(1.0, profile.walkSpeedKmh / 3.6);
+            const runWalkMps = Math.max(baseWalkMps + 0.8, profile.jogSpeedKmh / 3.6);
+            const planCalls = [
               emma
                 .planMultimodal({
                   fromLat,
                   fromLon,
                   toLat: req.destination.lat,
                   toLon: req.destination.lon,
-                  arriveBy: false,
-                  numItineraries: 6,
-                  walkSpeedMps: runWalkMps,
-                  minTransferTimeSec: Math.round(75 * profile.transferPaceFactor),
+                  date: parsedTime?.date,
+                  time: parsedTime?.time,
+                  arriveBy: req.mode === "arrive",
+                  numItineraries: 9,
+                  walkSpeedMps: baseWalkMps,
+                  minTransferTimeSec: Math.round(120 * profile.transferPaceFactor),
                 })
                 .pipe(Effect.result),
+            ];
+            if (isLive && profile.allowRunUnlocks) {
+              planCalls.push(
+                emma
+                  .planMultimodal({
+                    fromLat,
+                    fromLon,
+                    toLat: req.destination.lat,
+                    toLon: req.destination.lon,
+                    arriveBy: false,
+                    numItineraries: 6,
+                    walkSpeedMps: runWalkMps,
+                    minTransferTimeSec: Math.round(75 * profile.transferPaceFactor),
+                  })
+                  .pipe(Effect.result),
+              );
+            }
+            const planResults = yield* Effect.all(planCalls, { concurrency: 2 });
+            const fallbackItins = planResults.flatMap((r) => (Result.isSuccess(r) ? r.success : []));
+            if (fallbackItins.length > 0) {
+              rawItineraries = fallbackItins;
+            }
+          } else {
+            // Save into delta-invalidated cache!
+            const usesBubi = rawItineraries.some((it) =>
+              it.legs.some((l) => l.mode === "BIKE_SHARE"),
             );
-          }
-          const planResults = yield* Effect.all(planCalls, { concurrency: 2 });
-          const fallbackItins = planResults.flatMap((r) => (Result.isSuccess(r) ? r.success : []));
-          if (fallbackItins.length > 0) {
-            rawItineraries = fallbackItins;
+            raptorCache.set(raptorCacheKey, {
+              rawItineraries,
+              bailoutTrips,
+              regionalTripsCount,
+              touchedRoutes,
+              rtVersion: resultRtVer,
+              bubiVersion: curBubiVer,
+              usesBubi,
+              baseEngineMode: engineMode,
+              cachedAtMs: nowMs,
+            });
+            if (raptorCache.size > 64) {
+              const oldest = raptorCache.keys().next().value;
+              if (oldest) raptorCache.delete(oldest);
+            }
           }
         }
 
@@ -300,7 +406,7 @@ export const CorridorRouterLive: Layer.Layer<
                 railPairs.add(`${fromCode}|${toCode}`);
               }
             }
-            if (isLive && leg.realTime && leg.tripId && leg.fromStopId) {
+            if (isLive && !isCacheValid && leg.realTime && leg.tripId && leg.fromStopId) {
               observedSamples.push({
                 tripId: leg.tripId,
                 stopId: leg.fromStopId,
@@ -345,7 +451,6 @@ export const CorridorRouterLive: Layer.Layer<
           }
         }
 
-        // Only poll per-stop BKK REST if we fell back to EMMA (local McRAPTOR already has live GTFS-RT!)
         if (engineMode === "emma-fallback" && isLive && bkk.isEnabled && bkkStopIds.size > 0) {
           const bkkRes = yield* bkk.fetchPrecisionForStops([...bkkStopIds]).pipe(Effect.result);
           if (Result.isSuccess(bkkRes)) {
@@ -353,13 +458,11 @@ export const CorridorRouterLive: Layer.Layer<
           }
         }
 
-        // Fetch weather (10m cached — 0ms on cache hit)
         const weatherRes = yield* weather
           .fetchWeatherForPair(req.origin, req.destination)
           .pipe(Effect.result);
         const currentWeather = Result.isSuccess(weatherRes) ? weatherRes.success : snap.weather;
 
-        // Preload empirical SQLite reliability for lines in this query
         const relCache = new Map<string, LineReliability | null>();
         const relKeys = new Set<string>();
         for (const it of rawItineraries) {
@@ -393,7 +496,6 @@ export const CorridorRouterLive: Layer.Layer<
           baseSource: engineMode === "emma-fallback" ? "hybrid-engine" : "custom-engine",
         });
 
-        // Enrich any synthesized/McRAPTOR MOL Bubi legs with cached OSRM street cycling polylines
         const bubiPairs = new Map<
           string,
           { fromLat: number; fromLon: number; toLat: number; toLon: number }
@@ -464,7 +566,7 @@ export const CorridorRouterLive: Layer.Layer<
             localStopsCount: ltStatus.stopsCount,
             localTripsCount: ltStatus.tripsCount,
             rtPatchedTrips: ltStatus.rtPatchedTrips,
-            regionalTripsHydrated: regionalBundle.trips.length,
+            regionalTripsHydrated: regionalTripsCount,
           },
         };
       });
