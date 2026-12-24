@@ -450,3 +450,80 @@ export const CorridorStreamEventSchema = Schema.Struct({
   bubiHubDocks: Schema.NullOr(Schema.Number),
 });
 export type CorridorStreamEvent = typeof CorridorStreamEventSchema.Type;
+
+// ============================================================================
+// Exact CSP Schedule Solver Schemas (Variables: leaveTime, walkSpeed, useBubi)
+// ============================================================================
+
+export const PaceTierLabelSchema = Schema.Literals(["walk", "brisk", "jog", "sprint"]);
+export type PaceTierLabel = typeof PaceTierLabelSchema.Type;
+
+export const ScheduleSolveRequestSchema = Schema.Struct({
+  origin: PlaceSchema,
+  destination: PlaceSchema,
+  /** Start of departure window in epoch ms (defaults to current time). */
+  startEpochMs: Schema.optional(Schema.NullOr(Schema.Number)),
+  /** Departure horizon in seconds (default 7200 = next 2 hours). */
+  horizonSec: Schema.optional(Schema.Number),
+  /** Preferred comfortable walking speed in km/h (default 5.0). */
+  walkSpeedKmh: Schema.optional(Schema.Number),
+  /** Maximum willing speed (km/h) if running/sprinting saves arrival time (e.g. 5.0 / 9.0 / 13.5). */
+  maxSpeedKmh: Schema.optional(Schema.Number),
+  /** Whether MOL Bubi bike-share is allowed (false when carrying a bag). */
+  allowBubi: Schema.optional(Schema.Boolean),
+  bikeSpeedKmh: Schema.optional(Schema.Number),
+  transferPaceFactor: Schema.optional(Schema.Number),
+  hasHungaryPass: Schema.optional(Schema.Boolean),
+  hasStudentCard: Schema.optional(Schema.Boolean),
+  gps: Schema.optional(Schema.NullOr(GeoPointSchema)),
+});
+export type ScheduleSolveRequest = typeof ScheduleSolveRequestSchema.Type;
+
+export const ScheduleSolutionSchema = Schema.Struct({
+  id: Schema.String,
+  leaveTimeMs: Schema.Number,
+  arrivalTimeMs: Schema.Number,
+  durationSec: Schema.Number,
+  peakWalkSpeedKmh: Schema.Number,
+  paceLabel: PaceTierLabelSchema,
+  usesBubi: Schema.Boolean,
+  transfers: Schema.Number,
+  totalWalkMeters: Schema.Number,
+  totalBikeMeters: Schema.Number,
+  savingsVsNormalSec: Schema.Number,
+  fareHuf: Schema.NullOr(Schema.Number),
+  fareLabel: Schema.NullOr(Schema.String),
+  coveredByPass: Schema.Boolean,
+  reservationRequired: Schema.Boolean,
+  legs: Schema.Array(CorridorLegSchema),
+});
+export type ScheduleSolution = typeof ScheduleSolutionSchema.Type;
+
+export const ScheduleSolverStatsSchema = Schema.Struct({
+  solveMs: Schema.Number,
+  computeMs: Schema.Number,
+  departureEventsScanned: Schema.Number,
+  rawCandidates: Schema.Number,
+  prunedDominated: Schema.Number,
+  engineMode: EngineModeSchema,
+  localStopsCount: Schema.Number,
+  rtPatchedTrips: Schema.Number,
+  regionalTripsHydrated: Schema.Number,
+});
+export type ScheduleSolverStats = typeof ScheduleSolverStatsSchema.Type;
+
+export const ScheduleSolveResponseSchema = Schema.Struct({
+  origin: PlaceSchema,
+  destination: PlaceSchema,
+  nowMs: Schema.Number,
+  horizonSec: Schema.Number,
+  allowBubi: Schema.Boolean,
+  walkSpeedKmh: Schema.Number,
+  maxSpeedKmh: Schema.Number,
+  invariantVerified: Schema.Boolean,
+  solutions: Schema.Array(ScheduleSolutionSchema),
+  weather: Schema.NullOr(WeatherSnapshotSchema),
+  bubiDocks: Schema.Array(BubiDockStatusSchema),
+  solverStats: ScheduleSolverStatsSchema,
+});
+export type ScheduleSolveResponse = typeof ScheduleSolveResponseSchema.Type;

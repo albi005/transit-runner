@@ -32,7 +32,7 @@ fn cell_key(lat: f64, lon: f64) -> i64 {
 }
 
 pub struct SpatialGrid {
-    cells: HashMap<i64, Vec<u32>>,
+    pub(crate) cells: HashMap<i64, Vec<u32>>,
 }
 
 impl SpatialGrid {
@@ -440,7 +440,7 @@ impl RaptorEngine {
         }
     }
 
-    fn find_nearest_bubi(
+    pub(crate) fn find_nearest_bubi(
         &self,
         lat: f64,
         lon: f64,

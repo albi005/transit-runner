@@ -12,6 +12,7 @@ import {
   type JourneyNode,
   type Place,
   type RoutePlanResponse,
+  type ScheduleSolveResponse,
   type UserProfile,
   type VehicleMarker,
   estimateUrbanWalkMeters,
@@ -29,7 +30,8 @@ import {
   type VehiclesResponse,
 } from "./services.js";
 
-export type ActiveTab = "canvas" | "radar";
+export type ActiveTab = "schedule" | "radar";
+export type MaxPaceMode = "walk" | "jog" | "sprint";
 export type QueryMode = "live" | "depart" | "arrive";
 export type SseConnectionState = "connecting" | "live" | "reconnecting" | "offline";
 
@@ -177,7 +179,14 @@ export const publicPresetsAtom = Atom.make<ReadonlyArray<Place>>(PUBLIC_LANDMARK
 export const queryModeAtom = Atom.make<QueryMode>("live").pipe(Atom.keepAlive);
 export const planDateAtom = Atom.make<string>(formatBudapestYmd(Date.now())).pipe(Atom.keepAlive);
 export const planTimeAtom = Atom.make<string>(defaultBudapestTime()).pipe(Atom.keepAlive);
-export const activeTabAtom = Atom.make<ActiveTab>("canvas").pipe(Atom.keepAlive);
+export const activeTabAtom = Atom.make<ActiveTab>("schedule").pipe(Atom.keepAlive);
+export const cspMaxPaceModeAtom = Atom.make<MaxPaceMode>("sprint").pipe(Atom.keepAlive);
+export const cspAllowBubiAtom = Atom.make<boolean>(true).pipe(Atom.keepAlive);
+export const cspHorizonSecAtom = Atom.make<number>(7200).pipe(Atom.keepAlive);
+export const selectedSolutionIdAtom = Atom.make<string | null>(null).pipe(Atom.keepAlive);
+export const lastGoodScheduleAtom = Atom.make<ScheduleSolveResponse | null>(null).pipe(
+  Atom.keepAlive,
+);
 export const profileOpenAtom = Atom.make<boolean>(false).pipe(Atom.keepAlive);
 export const placePickerSlotAtom = Atom.make<"origin" | "destination" | null>(null).pipe(
   Atom.keepAlive,
@@ -262,6 +271,74 @@ export const serverConfigBootstrapAtom = appRuntime
 // ============================================================================
 // Server Plan / Fork / Vehicles / Status Effect Atoms
 // ============================================================================
+export const scheduleResultAtom = appRuntime
+  .atom((get) => {
+    const origin = get(originAtom);
+    const destination = get(destinationAtom);
+    const allowBubi = get(cspAllowBubiAtom);
+    const paceMode = get(cspMaxPaceModeAtom);
+    const horizonSec = get(cspHorizonSecAtom);
+    const profile = get(profileAtom);
+    const gps = get(gpsEnabledAtom) ? get(gpsPointAtom) : null;
+    get(refreshNonceAtom);
+
+    const maxSpeedKmh =
+      paceMode === "walk"
+        ? profile.walkSpeedKmh
+        : paceMode === "jog"
+          ? Math.max(profile.walkSpeedKmh + 1, profile.jogSpeedKmh)
+          : Math.max(profile.jogSpeedKmh + 1, profile.maxSprintKmh);
+
+    return Effect.gen(function* () {
+      const api = yield* CommuteApi;
+      const res = yield* api
+        .solveSchedule({
+          origin,
+          destination,
+          horizonSec,
+          walkSpeedKmh: profile.walkSpeedKmh,
+          maxSpeedKmh,
+          allowBubi,
+          bikeSpeedKmh: profile.bikeSpeedKmh,
+          transferPaceFactor: profile.transferPaceFactor,
+          hasHungaryPass: profile.hasHungaryPass,
+          hasStudentCard: profile.hasStudentCard,
+          gps,
+        })
+        .pipe(Effect.result);
+
+      if (Result.isSuccess(res)) {
+        get.set(lastGoodScheduleAtom, res.success);
+        return { data: res.success, error: null as string | null };
+      }
+      return {
+        data: get.once(lastGoodScheduleAtom),
+        error: res.failure.message,
+      };
+    });
+  })
+  .pipe(Atom.keepAlive);
+
+export const currentScheduleAtom = Atom.readable<{
+  readonly schedule: ScheduleSolveResponse | null;
+  readonly isLoading: boolean;
+  readonly error: string | null;
+}>((get) => {
+  const res = get(scheduleResultAtom);
+  const prev = get(lastGoodScheduleAtom);
+  if (AsyncResult.isSuccess(res)) {
+    return {
+      schedule: res.value.data,
+      isLoading: res.waiting,
+      error: res.value.error,
+    };
+  }
+  if (AsyncResult.isInitial(res)) {
+    return { schedule: prev, isLoading: true, error: null };
+  }
+  return { schedule: prev, isLoading: res.waiting, error: "Connection error" };
+});
+
 export const lastGoodPlanAtom = Atom.make<RoutePlanResponse | null>(null).pipe(Atom.keepAlive);
 
 function makePairKey(origin: Place, destination: Place): string {

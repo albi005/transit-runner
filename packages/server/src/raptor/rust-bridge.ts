@@ -19,6 +19,29 @@ const OP_LOAD_BASE = 1;
 const OP_PATCH_RT = 2;
 const OP_UPDATE_BUBI = 3;
 const OP_QUERY = 4;
+const OP_SOLVE_CSP = 6;
+
+export interface RustCspSolution {
+  readonly leaveTimeMs: number;
+  readonly arrivalTimeMs: number;
+  readonly durationSec: number;
+  readonly peakWalkSpeedKmh: number;
+  readonly usesBubi: boolean;
+  readonly transfers: number;
+  readonly savingsVsNormalSec: number;
+  readonly legs: CorridorLeg[];
+}
+
+export interface RustCspResult {
+  readonly solveMs: number;
+  readonly departureEventsScanned: number;
+  readonly rawCandidates: number;
+  readonly prunedDominated: number;
+  readonly rtVersion: number;
+  readonly invariantOk: boolean;
+  readonly touchedRoutes: ReadonlyArray<number>;
+  readonly solutions: ReadonlyArray<RustCspSolution>;
+}
 
 export interface RustQueryResult {
   readonly itineraries: ReadonlyArray<CorridorLeg[]>;
@@ -56,6 +79,21 @@ export interface RustRaptorShape {
     readonly referenceEpochSec: number;
     readonly profile: UserProfile;
   }) => Effect.Effect<RustQueryResult | null>;
+  readonly solveCsp: (params: {
+    readonly timetable: RaptorTimetable;
+    readonly regionalTrips: ReadonlyArray<RegionalTrip>;
+    readonly origin: Place;
+    readonly destination: Place;
+    readonly startLat: number;
+    readonly startLon: number;
+    readonly nowEpochSec: number;
+    readonly horizonSec: number;
+    readonly walkSpeedKmh: number;
+    readonly maxSpeedKmh: number;
+    readonly bikeSpeedKmh: number;
+    readonly transferPaceFactor: number;
+    readonly allowBubi: boolean;
+  }) => Effect.Effect<RustCspResult | null>;
 }
 
 export class RustRaptor extends Context.Service<RustRaptor, RustRaptorShape>()(
@@ -1102,6 +1140,483 @@ export const RustRaptorLive: Layer.Layer<RustRaptor> = Layer.effect(
       );
     };
 
+    const solveCsp: RustRaptorShape["solveCsp"] = (params) => {
+      if (!binPath) return Effect.succeed(null);
+
+      return sem.withPermit(
+        Effect.tryPromise({
+          try: async (): Promise<RustCspResult | null> => {
+            const {
+              timetable: tt,
+              regionalTrips,
+              origin,
+              destination,
+              startLat,
+              startLon,
+              nowEpochSec,
+              horizonSec,
+              walkSpeedKmh,
+              maxSpeedKmh,
+              bikeSpeedKmh,
+              transferPaceFactor,
+              allowBubi,
+            } = params;
+
+            if (loadedTimetableRef !== tt) {
+              await loadBaseUnlocked(tt);
+            }
+
+            const baseStopCount = tt.stops.length;
+            const regStops: Array<{
+              id: string;
+              name: string;
+              lat: number;
+              lon: number;
+              platformCode: string | null;
+            }> = [];
+            const regStopMap = new Map<string, number>();
+
+            const resolveStopIdx = (
+              stopId: string,
+              name: string,
+              lat: number,
+              lon: number,
+              platformCode: string | null,
+            ): number => {
+              const bIdx = tt.stopIdToIdx.get(stopId);
+              if (bIdx !== undefined) return bIdx;
+              const ex = regStopMap.get(stopId);
+              if (ex !== undefined) return ex;
+              const idx = baseStopCount + regStops.length;
+              regStops.push({ id: stopId, name, lat, lon, platformCode });
+              regStopMap.set(stopId, idx);
+              return idx;
+            };
+
+            const regRouteMap = new Map<string, number>();
+            let nextRegRoute = 1_000_000;
+            const preparedReg = regionalTrips
+              .filter((t) => t.stops.length >= 2)
+              .map((t) => {
+                let rIdx = regRouteMap.get(t.routeId);
+                if (rIdx === undefined) {
+                  rIdx = nextRegRoute++;
+                  regRouteMap.set(t.routeId, rIdx);
+                }
+                const stopIndices = t.stops.map((s) =>
+                  resolveStopIdx(s.stopId, s.name, s.lat, s.lon, s.platformCode),
+                );
+                return { trip: t, routeIdx: rIdx, stopIndices };
+              });
+
+            const out = new BinOut(1024 + regStops.length * 16 + preparedReg.length * 200);
+            out.f64(startLat);
+            out.f64(startLon);
+            out.f64(destination.lat);
+            out.f64(destination.lon);
+            out.i32(nowEpochSec);
+            out.i32(horizonSec);
+            out.f32(walkSpeedKmh);
+            out.f32(maxSpeedKmh);
+            out.f32(bikeSpeedKmh);
+            out.f32(transferPaceFactor);
+            out.u8(allowBubi ? 1 : 0);
+
+            out.u32(regStops.length);
+            for (const rs of regStops) {
+              out.f64(rs.lat);
+              out.f64(rs.lon);
+            }
+
+            out.u32(preparedReg.length);
+            for (const pr of preparedReg) {
+              out.u32(pr.routeIdx);
+              out.u8(pr.trip.mode === "RAIL" || pr.trip.mode === "COACH" ? 1 : 0);
+              out.u16(pr.trip.stops.length);
+              for (let i = 0; i < pr.trip.stops.length; i++) {
+                const s = pr.trip.stops[i];
+                out.i32(pr.stopIndices[i]);
+                out.i32(s.rtArrEpochSec);
+                out.i32(s.rtDepEpochSec);
+              }
+            }
+
+            const payload = await sendFrameRaw(OP_SOLVE_CSP, out.finishFrame(OP_SOLVE_CSP));
+            const r = new BinIn(payload);
+            const solveUs = r.u32();
+            const departureEventsScanned = r.u32();
+            const rawCandidates = r.u32();
+            const prunedDominated = r.u32();
+            const rtVersion = r.u32();
+            const invariantOk = r.u8() !== 0;
+            const touchedCount = r.u32();
+            const touchedRoutes: number[] = [];
+            for (let i = 0; i < touchedCount; i++) touchedRoutes.push(r.u32());
+
+            const getStopInfo = (idx: number) =>
+              idx < baseStopCount
+                ? {
+                    id: tt.stops[idx].id,
+                    name: tt.stops[idx].name,
+                    lat: tt.stops[idx].lat,
+                    lon: tt.stops[idx].lon,
+                    platformCode: tt.stops[idx].platformCode,
+                  }
+                : regStops[idx - baseStopCount];
+
+            const solCount = r.u32();
+            const solutions: RustCspSolution[] = [];
+
+            for (let c = 0; c < solCount; c++) {
+              const leaveSec = r.i32();
+              const arrSec = r.i32();
+              const durationSec = r.i32();
+              const peakWalkSpeedKmh = Math.round(r.f32() * 10) / 10;
+              const usesBubi = r.u8() !== 0;
+              const transfers = r.u8();
+              const savingsVsNormalSec = r.i32();
+              const stepCount = r.u16();
+              const legs: CorridorLeg[] = [];
+
+              for (let s = 0; s < stepCount; s++) {
+                const kind = r.u8();
+                if (kind === 0) {
+                  const stopIdx = r.i32();
+                  const startSec = r.i32();
+                  const endSec = r.i32();
+                  const distM = r.i32();
+                  r.f32(); // speedKmh
+                  if (stopIdx === -1) {
+                    // Direct Origin -> Destination Walk
+                    legs.push(
+                      makeWalkLeg({
+                        fromName: origin.shortName,
+                        fromLat: startLat,
+                        fromLon: startLon,
+                        toName: destination.shortName,
+                        toLat: destination.lat,
+                        toLon: destination.lon,
+                        distM,
+                        startSec,
+                        endSec,
+                        walkSpeedKmh,
+                      }),
+                    );
+                  } else {
+                    const st = getStopInfo(stopIdx);
+                    legs.push(
+                      makeWalkLeg({
+                        fromName: origin.shortName,
+                        fromLat: startLat,
+                        fromLon: startLon,
+                        toName: st.name,
+                        toLat: st.lat,
+                        toLon: st.lon,
+                        distM,
+                        startSec,
+                        endSec,
+                        walkSpeedKmh,
+                      }),
+                    );
+                  }
+                } else if (kind === 1) {
+                  const stopIdx = r.i32();
+                  const origDockIdx = r.u32();
+                  const destDockIdx = r.u32();
+                  const startSec = r.i32();
+                  const bikeStartSec = r.i32();
+                  const bikeEndSec = r.i32();
+                  const endSec = r.i32();
+                  const bikeDistM = r.i32();
+                  const walkToM = r.i32();
+                  const walkFromM = r.i32();
+                  const oDock = currentBubiDocks[origDockIdx];
+                  const dDock = currentBubiDocks[destDockIdx];
+                  const st = getStopInfo(stopIdx);
+                  if (oDock && dDock) {
+                    legs.push(
+                      makeWalkLeg({
+                        fromName: origin.shortName,
+                        fromLat: startLat,
+                        fromLon: startLon,
+                        toName: oDock.name,
+                        toLat: oDock.lat,
+                        toLon: oDock.lon,
+                        distM: walkToM,
+                        startSec,
+                        endSec: bikeStartSec,
+                        walkSpeedKmh,
+                      }),
+                      makeBubiLeg(oDock, dDock, bikeDistM, bikeStartSec, bikeEndSec, walkToM, walkFromM),
+                      makeWalkLeg({
+                        fromName: dDock.name,
+                        fromLat: dDock.lat,
+                        fromLon: dDock.lon,
+                        toName: st.name,
+                        toLat: st.lat,
+                        toLon: st.lon,
+                        distM: walkFromM,
+                        startSec: bikeEndSec,
+                        endSec,
+                        walkSpeedKmh,
+                      }),
+                    );
+                  }
+                } else if (kind === 2) {
+                  const patIdx = r.u32();
+                  const tripIdx = r.u32();
+                  const boardPos = r.u16();
+                  const alightPos = r.u16();
+                  const pat = tt.patterns[patIdx];
+                  const S = pat.stopCount;
+                  const off = tripIdx * S;
+                  const bStop = tt.stops[pat.stopIndices[boardPos]];
+                  const aStop = tt.stops[pat.stopIndices[alightPos]];
+                  const depSec = pat.rtDep[off + boardPos];
+                  const arrSecLeg = pat.rtArr[off + alightPos];
+                  const schedDep = pat.schedDep[off + boardPos];
+                  const schedArr = pat.schedArr[off + alightPos];
+                  const isRt = pat.tripRtMask[tripIdx] === 1;
+
+                  let geom = sliceShapeToPolyline(
+                    tt.shapes.get(pat.tripShapeIds[tripIdx]),
+                    bStop.lat,
+                    bStop.lon,
+                    aStop.lat,
+                    aStop.lon,
+                  );
+                  if (!geom) {
+                    const pts: Array<[number, number]> = [];
+                    for (let k = boardPos; k <= alightPos; k++) {
+                      const st = tt.stops[pat.stopIndices[k]];
+                      pts.push([st.lon, st.lat]);
+                    }
+                    geom = encodePolyline(pts);
+                  }
+                  let distM = 0;
+                  for (let k = boardPos; k < alightPos; k++) {
+                    const s1 = tt.stops[pat.stopIndices[k]];
+                    const s2 = tt.stops[pat.stopIndices[k + 1]];
+                    distM += haversineMeters(s1.lat, s1.lon, s2.lat, s2.lon);
+                  }
+
+                  legs.push({
+                    mode: pat.mode,
+                    startTimeMs: depSec * 1000,
+                    endTimeMs: arrSecLeg * 1000,
+                    durationSec: Math.max(30, arrSecLeg - depSec),
+                    distanceMeters: Math.round(distM * 1.1),
+                    realTime: isRt,
+                    dataSource: "bkk",
+                    departureDelaySec: depSec - schedDep,
+                    arrivalDelaySec: arrSecLeg - schedArr,
+                    fromName: bStop.name,
+                    fromStopId: bStop.id,
+                    fromLat: bStop.lat,
+                    fromLon: bStop.lon,
+                    fromPlatform: bStop.platformCode,
+                    toName: aStop.name,
+                    toStopId: aStop.id,
+                    toLat: aStop.lat,
+                    toLon: aStop.lon,
+                    toPlatform: aStop.platformCode,
+                    displayLine: pat.shortName,
+                    headsign: pat.tripHeadsigns[tripIdx] || null,
+                    trainNumber: null,
+                    tripId: pat.tripIds[tripIdx],
+                    agencyName: pat.agencyName,
+                    badgeBg: pat.badgeBg,
+                    badgeFg: pat.badgeFg,
+                    requiredSpeedKmh: null,
+                    bubi: null,
+                    liveVehicle: null,
+                    geometry: geom,
+                  });
+                } else if (kind === 3) {
+                  const regTripIdx = r.u32();
+                  const boardPos = r.u16();
+                  const alightPos = r.u16();
+                  const tr = preparedReg[regTripIdx].trip;
+                  const bSp = tr.stops[boardPos];
+                  const aSp = tr.stops[alightPos];
+                  let geom = sliceEncodedPolyline(
+                    tr.geometry,
+                    bSp.lat,
+                    bSp.lon,
+                    aSp.lat,
+                    aSp.lon,
+                  );
+                  if (!geom) {
+                    const pts: Array<[number, number]> = [];
+                    for (let k = boardPos; k <= alightPos; k++) {
+                      pts.push([tr.stops[k].lon, tr.stops[k].lat]);
+                    }
+                    geom = encodePolyline(pts);
+                  }
+                  let distM = 0;
+                  for (let k = boardPos; k < alightPos; k++) {
+                    distM += haversineMeters(
+                      tr.stops[k].lat,
+                      tr.stops[k].lon,
+                      tr.stops[k + 1].lat,
+                      tr.stops[k + 1].lon,
+                    );
+                  }
+                  legs.push({
+                    mode: tr.mode,
+                    startTimeMs: bSp.rtDepEpochSec * 1000,
+                    endTimeMs: aSp.rtArrEpochSec * 1000,
+                    durationSec: Math.max(30, aSp.rtArrEpochSec - bSp.rtDepEpochSec),
+                    distanceMeters: Math.round(distM * 1.12),
+                    realTime: bSp.realTime || aSp.realTime,
+                    dataSource: "emma",
+                    departureDelaySec: bSp.rtDepEpochSec - bSp.schedDepEpochSec,
+                    arrivalDelaySec: aSp.rtArrEpochSec - aSp.schedArrEpochSec,
+                    fromName: bSp.name,
+                    fromStopId: bSp.stopId,
+                    fromLat: bSp.lat,
+                    fromLon: bSp.lon,
+                    fromPlatform: bSp.platformCode,
+                    toName: aSp.name,
+                    toStopId: aSp.stopId,
+                    toLat: aSp.lat,
+                    toLon: aSp.lon,
+                    toPlatform: aSp.platformCode,
+                    displayLine: tr.displayLine,
+                    headsign: tr.headsign,
+                    trainNumber: tr.trainNumber,
+                    tripId: tr.tripId,
+                    agencyName: tr.agencyName,
+                    badgeBg: tr.badgeBg,
+                    badgeFg: tr.badgeFg,
+                    requiredSpeedKmh: null,
+                    bubi: null,
+                    liveVehicle: null,
+                    geometry: geom,
+                  });
+                } else if (kind === 4) {
+                  const fromIdx = r.i32();
+                  const toIdx = r.i32();
+                  const startSec = r.i32();
+                  const endSec = r.i32();
+                  const distM = r.i32();
+                  const fSt = getStopInfo(fromIdx);
+                  const tSt = getStopInfo(toIdx);
+                  legs.push(
+                    makeWalkLeg({
+                      fromName: fSt.name,
+                      fromLat: fSt.lat,
+                      fromLon: fSt.lon,
+                      toName: tSt.name,
+                      toLat: tSt.lat,
+                      toLon: tSt.lon,
+                      distM,
+                      startSec,
+                      endSec,
+                      walkSpeedKmh,
+                    }),
+                  );
+                } else if (kind === 5) {
+                  const fromIdx = r.i32();
+                  const startSec = r.i32();
+                  const endSec = r.i32();
+                  const distM = r.i32();
+                  const fSt = getStopInfo(fromIdx);
+                  legs.push(
+                    makeWalkLeg({
+                      fromName: fSt.name,
+                      fromLat: fSt.lat,
+                      fromLon: fSt.lon,
+                      toName: destination.shortName,
+                      toLat: destination.lat,
+                      toLon: destination.lon,
+                      distM,
+                      startSec,
+                      endSec,
+                      walkSpeedKmh,
+                    }),
+                  );
+                } else if (kind === 6) {
+                  const fromIdx = r.i32();
+                  const origDockIdx = r.u32();
+                  const destDockIdx = r.u32();
+                  const startSec = r.i32();
+                  const bikeStartSec = r.i32();
+                  const bikeEndSec = r.i32();
+                  const endSec = r.i32();
+                  const bikeDistM = r.i32();
+                  const walkToM = r.i32();
+                  const walkFromM = r.i32();
+                  const oDock = currentBubiDocks[origDockIdx];
+                  const dDock = currentBubiDocks[destDockIdx];
+                  const fromName = fromIdx === -1 ? origin.shortName : getStopInfo(fromIdx).name;
+                  const fromLat = fromIdx === -1 ? startLat : getStopInfo(fromIdx).lat;
+                  const fromLon = fromIdx === -1 ? startLon : getStopInfo(fromIdx).lon;
+                  if (oDock && dDock) {
+                    legs.push(
+                      makeWalkLeg({
+                        fromName,
+                        fromLat,
+                        fromLon,
+                        toName: oDock.name,
+                        toLat: oDock.lat,
+                        toLon: oDock.lon,
+                        distM: walkToM,
+                        startSec,
+                        endSec: bikeStartSec,
+                        walkSpeedKmh,
+                      }),
+                      makeBubiLeg(oDock, dDock, bikeDistM, bikeStartSec, bikeEndSec, walkToM, walkFromM),
+                      makeWalkLeg({
+                        fromName: dDock.name,
+                        fromLat: dDock.lat,
+                        fromLon: dDock.lon,
+                        toName: destination.shortName,
+                        toLat: destination.lat,
+                        toLon: destination.lon,
+                        distM: walkFromM,
+                        startSec: bikeEndSec,
+                        endSec,
+                        walkSpeedKmh,
+                      }),
+                    );
+                  }
+                }
+              }
+
+              if (legs.length > 0) {
+                solutions.push({
+                  leaveTimeMs: leaveSec * 1000,
+                  arrivalTimeMs: arrSec * 1000,
+                  durationSec,
+                  peakWalkSpeedKmh,
+                  usesBubi,
+                  transfers,
+                  savingsVsNormalSec,
+                  legs,
+                });
+              }
+            }
+
+            return {
+              solveMs: Math.round((solveUs / 1000) * 100) / 100,
+              departureEventsScanned,
+              rawCandidates,
+              prunedDominated,
+              rtVersion,
+              invariantOk,
+              touchedRoutes,
+              solutions,
+            };
+          },
+          catch: (e) => {
+            killWorker();
+            return e instanceof Error ? e.message : String(e);
+          },
+        }).pipe(Effect.catch(() => Effect.succeed(null))),
+      );
+    };
+
     // Keep unused helper reference clean
     void callRpc;
 
@@ -1114,6 +1629,7 @@ export const RustRaptorLive: Layer.Layer<RustRaptor> = Layer.effect(
       syncRtDelta,
       syncBubiDocks,
       query,
+      solveCsp,
     };
   }),
 );

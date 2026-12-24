@@ -12,6 +12,9 @@ import {
   type RoutePlanRequest,
   type RoutePlanResponse,
   RoutePlanResponseSchema,
+  type ScheduleSolveRequest,
+  type ScheduleSolveResponse,
+  ScheduleSolveResponseSchema,
   type UserProfile,
   UserProfileSchema,
   type VehicleMarker,
@@ -52,6 +55,7 @@ export interface CommuteApiShape {
   readonly geocode: (query: string) => Effect.Effect<GeocodeResponse, ApiError>;
   readonly plan: (req: RoutePlanRequest) => Effect.Effect<RoutePlanResponse, ApiError>;
   readonly fork: (req: ForkRequest) => Effect.Effect<RoutePlanResponse, ApiError>;
+  readonly solveSchedule: (req: ScheduleSolveRequest) => Effect.Effect<ScheduleSolveResponse, ApiError>;
   readonly getStatus: () => Effect.Effect<CorridorStatusResponse, ApiError>;
   readonly getTelemetry: () => Effect.Effect<TelemetryResponse, ApiError>;
   readonly getVehicles: () => Effect.Effect<VehiclesResponse, ApiError>;
@@ -131,6 +135,12 @@ export const CommuteApiLive: Layer.Layer<CommuteApi> = Layer.succeed(CommuteApi,
     }),
   fork: (req) =>
     fetchAndDecode("/api/fork", RoutePlanResponseSchema, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    }),
+  solveSchedule: (req) =>
+    fetchAndDecode("/api/solve", ScheduleSolveResponseSchema, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),

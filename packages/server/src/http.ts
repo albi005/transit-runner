@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
-import { ForkRequestSchema, RoutePlanRequestSchema } from "@commute/shared";
+import {
+  ForkRequestSchema,
+  RoutePlanRequestSchema,
+  ScheduleSolveRequestSchema,
+} from "@commute/shared";
 import { Effect, Layer, Result, Stream } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { AppConfig } from "./config.js";
@@ -171,6 +175,27 @@ export const ApiRoutes = Layer.mergeAll(
       }
       const forked = yield* router.fork(parsed.success);
       return HttpServerResponse.jsonUnsafe(forked, {
+        headers: { "cache-control": "no-store" },
+      });
+    }),
+  ),
+
+  HttpRouter.add(
+    "POST",
+    "/api/solve",
+    Effect.gen(function* () {
+      const router = yield* CorridorRouter;
+      const parsed = yield* HttpServerRequest.schemaBodyJson(ScheduleSolveRequestSchema).pipe(
+        Effect.result,
+      );
+      if (Result.isFailure(parsed)) {
+        return HttpServerResponse.jsonUnsafe(
+          { error: "Invalid schedule solve request", detail: String(parsed.failure) },
+          { status: 400 },
+        );
+      }
+      const solved = yield* router.solveSchedule(parsed.success);
+      return HttpServerResponse.jsonUnsafe(solved, {
         headers: { "cache-control": "no-store" },
       });
     }),

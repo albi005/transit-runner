@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod csp;
 mod raptor;
 mod wire;
 
 use std::io::{self, BufReader, BufWriter};
 
+use csp::CspRequest;
 use raptor::{
     BasePattern, BubiDock, QueryRequest, RaptorEngine, ReconstructedStep, RegionalTripInput,
     RtUpdateItem,
@@ -16,6 +18,7 @@ const OP_PATCH_RT: u8 = 2;
 const OP_UPDATE_BUBI: u8 = 3;
 const OP_QUERY: u8 = 4;
 const OP_PING: u8 = 5;
+const OP_SOLVE_CSP: u8 = 6;
 
 fn handle_load_base(engine: &mut RaptorEngine, payload: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut r = BinReader::new(payload);
@@ -343,6 +346,211 @@ fn handle_query(engine: &RaptorEngine, payload: &[u8]) -> Result<Vec<u8>, &'stat
     Ok(w.into_bytes())
 }
 
+fn write_step(w: &mut BinWriter, step: ReconstructedStep) {
+    match step {
+        ReconstructedStep::AccessWalk {
+            stop_idx,
+            start_sec,
+            end_sec,
+            dist_m,
+            speed_kmh,
+        } => {
+            w.write_u8(0);
+            w.write_i32(stop_idx);
+            w.write_i32(start_sec);
+            w.write_i32(end_sec);
+            w.write_i32(dist_m);
+            w.write_f32(speed_kmh);
+        }
+        ReconstructedStep::AccessBubi {
+            stop_idx,
+            orig_dock_idx,
+            dest_dock_idx,
+            start_sec,
+            bike_start_sec,
+            bike_end_sec,
+            end_sec,
+            bike_dist_m,
+            walk_to_m,
+            walk_from_m,
+        } => {
+            w.write_u8(1);
+            w.write_i32(stop_idx);
+            w.write_u32(orig_dock_idx);
+            w.write_u32(dest_dock_idx);
+            w.write_i32(start_sec);
+            w.write_i32(bike_start_sec);
+            w.write_i32(bike_end_sec);
+            w.write_i32(end_sec);
+            w.write_i32(bike_dist_m);
+            w.write_i32(walk_to_m);
+            w.write_i32(walk_from_m);
+        }
+        ReconstructedStep::BaseTransit {
+            pat_idx,
+            trip_idx,
+            board_pos,
+            alight_pos,
+        } => {
+            w.write_u8(2);
+            w.write_u32(pat_idx);
+            w.write_u32(trip_idx);
+            w.write_u16(board_pos);
+            w.write_u16(alight_pos);
+        }
+        ReconstructedStep::RegionalTransit {
+            reg_trip_idx,
+            board_pos,
+            alight_pos,
+        } => {
+            w.write_u8(3);
+            w.write_u32(reg_trip_idx);
+            w.write_u16(board_pos);
+            w.write_u16(alight_pos);
+        }
+        ReconstructedStep::Transfer {
+            from_stop_idx,
+            to_stop_idx,
+            start_sec,
+            end_sec,
+            dist_m,
+        } => {
+            w.write_u8(4);
+            w.write_i32(from_stop_idx);
+            w.write_i32(to_stop_idx);
+            w.write_i32(start_sec);
+            w.write_i32(end_sec);
+            w.write_i32(dist_m);
+        }
+        ReconstructedStep::EgressWalk {
+            from_stop_idx,
+            start_sec,
+            end_sec,
+            dist_m,
+        } => {
+            w.write_u8(5);
+            w.write_i32(from_stop_idx);
+            w.write_i32(start_sec);
+            w.write_i32(end_sec);
+            w.write_i32(dist_m);
+        }
+        ReconstructedStep::EgressBubi {
+            from_stop_idx,
+            orig_dock_idx,
+            dest_dock_idx,
+            start_sec,
+            bike_start_sec,
+            bike_end_sec,
+            end_sec,
+            bike_dist_m,
+            walk_to_m,
+            walk_from_m,
+        } => {
+            w.write_u8(6);
+            w.write_i32(from_stop_idx);
+            w.write_u32(orig_dock_idx);
+            w.write_u32(dest_dock_idx);
+            w.write_i32(start_sec);
+            w.write_i32(bike_start_sec);
+            w.write_i32(bike_end_sec);
+            w.write_i32(end_sec);
+            w.write_i32(bike_dist_m);
+            w.write_i32(walk_to_m);
+            w.write_i32(walk_from_m);
+        }
+    }
+}
+
+fn handle_solve_csp(engine: &RaptorEngine, payload: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut r = BinReader::new(payload);
+    let start_lat = r.read_f64()?;
+    let start_lon = r.read_f64()?;
+    let dest_lat = r.read_f64()?;
+    let dest_lon = r.read_f64()?;
+    let now_epoch_sec = r.read_i32()?;
+    let horizon_sec = r.read_i32()?;
+    let walk_speed_kmh = r.read_f32()?;
+    let max_speed_kmh = r.read_f32()?;
+    let bike_speed_kmh = r.read_f32()?;
+    let transfer_pace_factor = r.read_f32()?;
+    let flags = r.read_u8()?;
+
+    let reg_stop_count = r.read_u32()? as usize;
+    let mut reg_lats = Vec::with_capacity(reg_stop_count);
+    let mut reg_lons = Vec::with_capacity(reg_stop_count);
+    for _ in 0..reg_stop_count {
+        reg_lats.push(r.read_f64()?);
+        reg_lons.push(r.read_f64()?);
+    }
+
+    let reg_trip_count = r.read_u32()? as usize;
+    let mut reg_trips = Vec::with_capacity(reg_trip_count);
+    for _ in 0..reg_trip_count {
+        let route_idx = r.read_u32()?;
+        let is_trunk = r.read_u8()? != 0;
+        let sc = r.read_u16()? as usize;
+        let mut stop_indices = Vec::with_capacity(sc);
+        let mut rt_arr = Vec::with_capacity(sc);
+        let mut rt_dep = Vec::with_capacity(sc);
+        for _ in 0..sc {
+            stop_indices.push(r.read_i32()?);
+            rt_arr.push(r.read_i32()?);
+            rt_dep.push(r.read_i32()?);
+        }
+        reg_trips.push(RegionalTripInput {
+            route_idx,
+            is_trunk,
+            stop_indices,
+            rt_arr,
+            rt_dep,
+        });
+    }
+
+    let out = engine.solve_csp(&CspRequest {
+        start_lat,
+        start_lon,
+        dest_lat,
+        dest_lon,
+        now_epoch_sec,
+        horizon_sec,
+        walk_speed_kmh,
+        max_speed_kmh,
+        bike_speed_kmh,
+        transfer_pace_factor,
+        allow_bubi: (flags & 1) != 0,
+        regional_stop_lats: reg_lats,
+        regional_stop_lons: reg_lons,
+        regional_trips: reg_trips,
+    });
+
+    let mut w = BinWriter::with_capacity(4096);
+    w.write_u32(out.solve_us);
+    w.write_u32(out.departure_events_scanned);
+    w.write_u32(out.raw_candidates);
+    w.write_u32(out.pruned_dominated);
+    w.write_u32(out.rt_version);
+    w.write_u8(u8::from(out.invariant_ok));
+    w.write_u32(out.touched_routes.len() as u32);
+    for r_idx in out.touched_routes {
+        w.write_u32(r_idx);
+    }
+    w.write_u32(out.solutions.len() as u32);
+    for sol in out.solutions {
+        w.write_i32(sol.leave_sec);
+        w.write_i32(sol.arrival_sec);
+        w.write_i32(sol.duration_sec);
+        w.write_f32(sol.peak_walk_speed_kmh);
+        w.write_u8(u8::from(sol.uses_bubi));
+        w.write_u8(sol.transfers);
+        w.write_i32(sol.savings_vs_normal_sec);
+        w.write_u16(sol.steps.len() as u16);
+        for step in sol.steps {
+            write_step(&mut w, step);
+        }
+    }
+    Ok(w.into_bytes())
+}
+
 fn handle_ping(engine: &RaptorEngine) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(20);
     w.write_u32(engine.stop_lats.len() as u32);
@@ -367,6 +575,7 @@ fn main() -> io::Result<()> {
             OP_UPDATE_BUBI => handle_update_bubi(&mut engine, &payload),
             OP_QUERY => handle_query(&engine, &payload),
             OP_PING => Ok(handle_ping(&engine)),
+            OP_SOLVE_CSP => handle_solve_csp(&engine, &payload),
             _ => Err("unknown opcode"),
         };
 
