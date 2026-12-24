@@ -217,19 +217,19 @@ impl RaptorEngine {
         let mut total_events_scanned: u32 = 0;
 
         // ====================================================================
-        // PASS 1: Exact Reverse-Chronological Range-RAPTOR at Preferred Normal Pace
-        // (Guarantees every non-dominated normal-pace departure over [now, now + horizon])
+        // PASS 1A: Exact Reverse-Chronological Range-RAPTOR at Preferred Normal Pace (NO Bubi)
+        // Guarantees every non-dominated pure-transit departure and exact no-Bubi baseline.
         // ====================================================================
-        let mut normal_seeds = self.collect_normal_departure_seeds(
+        let mut normal_no_bubi_seeds = self.collect_normal_departure_seeds(
             req,
             &ctx,
             req.now_epoch_sec,
             horizon_end,
             walk_kmh,
             walk_mps,
-            req.allow_bubi,
+            false,
         );
-        total_events_scanned += normal_seeds.len() as u32;
+        total_events_scanned += normal_no_bubi_seeds.len() as u32;
 
         // Precompute continuous on-demand duration bounds (Direct Walk & Direct MOL Bubi can leave at ANY time!)
         let direct_walk_dur_opt: Option<i32> = {
@@ -288,32 +288,78 @@ impl RaptorEngine {
             false
         };
 
-        let mut normal_candidates: Vec<RawCandidate> = self
+        let mut normal_no_bubi_cands: Vec<RawCandidate> = self
             .run_reverse_range_raptor(
                 req,
                 &ctx,
-                &mut normal_seeds,
+                &mut normal_no_bubi_seeds,
                 walk_kmh,
                 walk_kmh,
-                req.allow_bubi,
+                false,
+                direct_walk_dur_opt,
+                None,
             )
             .into_iter()
             .filter(|c| !is_beaten_by_on_demand(c))
             .collect();
 
-        // Also add direct on-demand Walk & Direct MOL Bubi at t_now into normal_candidates
-        self.push_on_demand_candidates(req, &ctx, walk_kmh, walk_mps, bike_mps, &mut normal_candidates);
+        // Direct on-demand Walk baseline (no Bubi)
+        self.push_on_demand_candidates(req, &ctx, walk_kmh, walk_mps, bike_mps, false, &mut normal_no_bubi_cands);
+
+        let normal_no_bubi_frontier = filter_strict_monotonic(normal_no_bubi_cands);
+        let normal_no_bubi_pairs: Vec<(i32, i32)> = normal_no_bubi_frontier
+            .iter()
+            .map(|s| (s.leave_sec, s.arrival_sec))
+            .collect();
+        let normal_no_bubi_arr_if_leave_at = |leave_sec: i32| -> i32 {
+            for &(l, a) in &normal_no_bubi_pairs {
+                if l >= leave_sec {
+                    return a;
+                }
+            }
+            i32::MAX
+        };
+
+        // ====================================================================
+        // PASS 1B: Exact Reverse-Chronological Range-RAPTOR WITH MOL Bubi (when allowed)
+        // Runs separately so dominated Transit+Bubi combos can NEVER prune pure-transit departures!
+        // ====================================================================
+        let mut normal_candidates: Vec<RawCandidate> = normal_no_bubi_frontier;
+        if req.allow_bubi {
+            let mut normal_bubi_seeds = self.collect_normal_departure_seeds(
+                req,
+                &ctx,
+                req.now_epoch_sec,
+                horizon_end,
+                walk_kmh,
+                walk_mps,
+                true,
+            );
+            total_events_scanned += normal_bubi_seeds.len() as u32;
+            let bubi_cands = self.run_reverse_range_raptor(
+                req,
+                &ctx,
+                &mut normal_bubi_seeds,
+                walk_kmh,
+                walk_kmh,
+                true,
+                direct_walk_dur_opt,
+                direct_bubi_dur_opt,
+            );
+            for c in bubi_cands {
+                if !is_beaten_by_on_demand(&c) {
+                    normal_candidates.push(c);
+                }
+            }
+            // Add Direct MOL Bubi at t_now
+            self.push_on_demand_candidates(req, &ctx, walk_kmh, walk_mps, bike_mps, true, &mut normal_candidates);
+        }
 
         // Compute exact normal-pace baseline monotonic frontier (used to verify whether
         // jogging/sprinting genuinely saves arrival time!)
         let normal_frontier = filter_strict_monotonic(normal_candidates);
 
-        // Helper: what is the earliest arrival achievable by normal walking leaving at <= `leave_sec`?
-        // Since normal_frontier is strictly sorted by leave_sec ascending and arrival_sec ascending,
-        // the earliest normal arrival available at or after `t_now` is `normal_frontier[0].arrival_sec`,
-        // and for any leave_sec >= normal_frontier[k].leave_sec, normal walking can leave at or before
-        // `leave_sec` and arrive at `normal_frontier[0..=k]` — specifically, leaving at `leave_sec` with
-        // normal walk achieves the first normal solution with `s.leave_sec >= leave_sec`!
+        // Earliest normal-pace arrival achievable when leaving at `leave_sec`
         let normal_pairs: Vec<(i32, i32)> = normal_frontier
             .iter()
             .map(|s| (s.leave_sec, s.arrival_sec))
@@ -363,6 +409,8 @@ impl RaptorEngine {
                     walk_kmh,
                     tier_kmh,
                     req.allow_bubi,
+                    direct_walk_dur_opt,
+                    direct_bubi_dur_opt,
                 );
                 for c in tier_cands {
                     if is_beaten_by_on_demand(&c) {
@@ -395,6 +443,8 @@ impl RaptorEngine {
                 walk_kmh,
                 xfer_speed,
                 req.allow_bubi,
+                direct_walk_dur_opt,
+                direct_bubi_dur_opt,
             );
             for c in xfer_cands {
                 if is_beaten_by_on_demand(&c) {
@@ -417,7 +467,7 @@ impl RaptorEngine {
         let final_raw = filter_strict_monotonic(combined_pool);
         let pruned_dominated = raw_candidates_count.saturating_sub(final_raw.len() as u32);
 
-        // Compute savings vs normal pace for any jog/sprint or Bubi solution
+        // Compute honest arrival-time savings vs normal pace (and vs no-Bubi for Bubi routes)
         let mut touched: HashSet<u32> = HashSet::new();
         let mut solutions: Vec<CspSolution> = Vec::with_capacity(final_raw.len());
 
@@ -426,17 +476,30 @@ impl RaptorEngine {
             for &r in &c.routes {
                 touched.insert(r);
             }
-            let savings = if c.peak_walk_speed_kmh > walk_kmh + 0.6 || c.uses_bubi {
-                // Compare against the next strictly gentler (walk, no-bubi) solution in the schedule
-                let next_gentle_arr = final_raw
-                    .iter()
-                    .skip(i + 1)
-                    .find(|n| n.peak_walk_speed_kmh <= walk_kmh + 0.6 && !n.uses_bubi)
-                    .or_else(|| final_raw.get(i + 1))
-                    .map(|n| n.arrival_sec);
-                match next_gentle_arr {
-                    Some(na) if na > c.arrival_sec => na - c.arrival_sec,
-                    _ => 0,
+            let savings = if c.uses_bubi {
+                let baseline = normal_no_bubi_arr_if_leave_at(c.leave_sec);
+                if baseline < i32::MAX && baseline > c.arrival_sec {
+                    baseline - c.arrival_sec
+                } else {
+                    final_raw
+                        .iter()
+                        .skip(i + 1)
+                        .find(|n| !n.uses_bubi)
+                        .map(|n| (n.arrival_sec - c.arrival_sec).max(0))
+                        .unwrap_or(0)
+                }
+            } else if c.peak_walk_speed_kmh > walk_kmh + 0.6 {
+                let baseline = normal_arr_if_leave_at(c.leave_sec);
+                if baseline < i32::MAX && baseline > c.arrival_sec {
+                    baseline - c.arrival_sec
+                } else {
+                    final_raw
+                        .iter()
+                        .skip(i + 1)
+                        .find(|n| n.peak_walk_speed_kmh <= walk_kmh + 0.6 && !n.uses_bubi)
+                        .or_else(|| final_raw.get(i + 1))
+                        .map(|n| (n.arrival_sec - c.arrival_sec).max(0))
+                        .unwrap_or(0)
                 }
             } else {
                 0
@@ -847,30 +910,33 @@ impl RaptorEngine {
         walk_kmh: f32,
         walk_mps: f64,
         bike_mps: f64,
+        only_bubi: bool,
         out: &mut Vec<RawCandidate>,
     ) {
-        let straight_m = haversine_m(req.start_lat, req.start_lon, req.dest_lat, req.dest_lon);
-        let walk_m = ((straight_m * 1.24).round() as i32).max(30);
-        if walk_m <= 4000 {
-            let dur = ((walk_m as f64 / walk_mps).round() as i32).max(30);
-            out.push(RawCandidate {
-                leave_sec: req.now_epoch_sec,
-                arrival_sec: req.now_epoch_sec + dur,
-                peak_walk_speed_kmh: walk_kmh,
-                uses_bubi: false,
-                transfers: 0,
-                steps: vec![ReconstructedStep::AccessWalk {
-                    stop_idx: -1, // sentinel for direct origin -> destination walk
-                    start_sec: req.now_epoch_sec,
-                    end_sec: req.now_epoch_sec + dur,
-                    dist_m: walk_m,
-                    speed_kmh: walk_kmh,
-                }],
-                routes: Vec::new(),
-            });
+        if !only_bubi {
+            let straight_m = haversine_m(req.start_lat, req.start_lon, req.dest_lat, req.dest_lon);
+            let walk_m = ((straight_m * 1.24).round() as i32).max(30);
+            if walk_m <= 4000 {
+                let dur = ((walk_m as f64 / walk_mps).round() as i32).max(30);
+                out.push(RawCandidate {
+                    leave_sec: req.now_epoch_sec,
+                    arrival_sec: req.now_epoch_sec + dur,
+                    peak_walk_speed_kmh: walk_kmh,
+                    uses_bubi: false,
+                    transfers: 0,
+                    steps: vec![ReconstructedStep::AccessWalk {
+                        stop_idx: -1, // sentinel for direct origin -> destination walk
+                        start_sec: req.now_epoch_sec,
+                        end_sec: req.now_epoch_sec + dur,
+                        dist_m: walk_m,
+                        speed_kmh: walk_kmh,
+                    }],
+                    routes: Vec::new(),
+                });
+            }
         }
 
-        if req.allow_bubi {
+        if only_bubi && req.allow_bubi {
             if let (Some((o_idx, w_to_m)), Some((d_idx, w_from_m))) = (ctx.orig_bubi, ctx.dest_bubi)
             {
                 if o_idx != d_idx {
@@ -923,6 +989,8 @@ impl RaptorEngine {
         walk_kmh: f32,
         transfer_speed_kmh: f32,
         allow_bubi: bool,
+        direct_walk_dur_opt: Option<i32>,
+        direct_bubi_dur_opt: Option<i32>,
     ) -> Vec<RawCandidate> {
         if seeds.is_empty() {
             return Vec::new();
@@ -1138,7 +1206,11 @@ impl RaptorEngine {
                     if let Some(&w_dist) = ctx.dest_walk_map.get(&lbl.stop_idx) {
                         let e_sec = (w_dist as f64 / walk_mps).round() as i32;
                         let arr = lbl.arr_sec + e_sec;
-                        if arr < *best_dest {
+                        let dur = arr - leave_sec;
+                        let beaten_walk = direct_walk_dur_opt.is_some_and(|wd| dur >= wd);
+                        let beaten_bubi = lbl.used_bubi
+                            && direct_bubi_dur_opt.is_some_and(|bd| dur >= bd - 90);
+                        if !beaten_walk && !beaten_bubi && arr < *best_dest {
                             *best_dest = arr;
                             best_hit_this_iter =
                                 Some((arr, transfers, lbl.used_bubi, lid, w_dist, None));
@@ -1172,7 +1244,12 @@ impl RaptorEngine {
                                             let bs = lbl.arr_sec + w_to_s;
                                             let be = bs + bike_s;
                                             let arr = be + w_from_s;
-                                            if arr < *best_dest {
+                                            let dur = arr - leave_sec;
+                                            let beaten_walk =
+                                                direct_walk_dur_opt.is_some_and(|wd| dur >= wd);
+                                            let beaten_bubi = direct_bubi_dur_opt
+                                                .is_some_and(|bd| dur >= bd - 90);
+                                            if !beaten_walk && !beaten_bubi && arr < *best_dest {
                                                 *best_dest = arr;
                                                 best_hit_this_iter = Some((
                                                     arr,
@@ -1391,7 +1468,8 @@ impl RaptorEngine {
                                 ((dist_m as f64 / xfer_mps).round() as i32 + TRANSFER_PAD_SEC)
                                     .min(base_sec)
                             } else {
-                                base_sec
+                                ((dist_m as f64 / walk_mps).round() as i32 + TRANSFER_PAD_SEC)
+                                    .max(base_sec)
                             };
                             let t_sec =
                                 ((speed_sec as f32 * req.transfer_pace_factor).round() as i32)
@@ -1582,7 +1660,12 @@ impl RaptorEngine {
                         } => {
                             let target_b = next_board.unwrap_or(n.arr_sec);
                             let avail = (target_b - start_sec - TRANSFER_PAD_SEC).max(15);
-                            let req_xfer_kmh = (((dist_m as f64) / (avail as f64)) * 3.6) as f32;
+                            let raw_xfer_kmh = (((dist_m as f64) / (avail as f64)) * 3.6) as f32;
+                            let req_xfer_kmh = if transfer_speed_kmh <= walk_kmh + 0.5 {
+                                raw_xfer_kmh.min(walk_kmh)
+                            } else {
+                                raw_xfer_kmh
+                            };
                             if req_xfer_kmh > peak_speed_kmh {
                                 peak_speed_kmh = req_xfer_kmh;
                             }
@@ -1872,6 +1955,72 @@ mod tests {
             assert!(
                 verify_strict_monotonic_invariant(&out.solutions),
                 "Failed invariant on iter={iter} offset={offset} bubi={allow_bubi} max_speed={max_speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn enabling_bubi_never_loses_undominated_transit_departures() {
+        let engine = make_synthetic_engine();
+        let base_t = 1_700_000_000_i32;
+
+        let no_bubi = engine.solve_csp(&CspRequest {
+            start_lat: 47.4979,
+            start_lon: 19.0540,
+            dest_lat: 47.4644,
+            dest_lon: 19.0207,
+            now_epoch_sec: base_t,
+            horizon_sec: 5400,
+            walk_speed_kmh: 5.0,
+            max_speed_kmh: 5.0,
+            bike_speed_kmh: 17.5,
+            transfer_pace_factor: 1.0,
+            allow_bubi: false,
+            regional_stop_lats: Vec::new(),
+            regional_stop_lons: Vec::new(),
+            regional_trips: Vec::new(),
+        });
+
+        let with_bubi = engine.solve_csp(&CspRequest {
+            start_lat: 47.4979,
+            start_lon: 19.0540,
+            dest_lat: 47.4644,
+            dest_lon: 19.0207,
+            now_epoch_sec: base_t,
+            horizon_sec: 5400,
+            walk_speed_kmh: 5.0,
+            max_speed_kmh: 5.0,
+            bike_speed_kmh: 17.5,
+            transfer_pace_factor: 1.0,
+            allow_bubi: true,
+            regional_stop_lats: Vec::new(),
+            regional_stop_lons: Vec::new(),
+            regional_trips: Vec::new(),
+        });
+
+        assert!(verify_strict_monotonic_invariant(&no_bubi.solutions));
+        assert!(verify_strict_monotonic_invariant(&with_bubi.solutions));
+
+        // Walk-only must never emit speed above walk_speed_kmh
+        for s in &no_bubi.solutions {
+            assert!(
+                s.peak_walk_speed_kmh <= 5.05,
+                "Normal walk exceeded 5.0 km/h: {}",
+                s.peak_walk_speed_kmh
+            );
+        }
+
+        // Every no-Bubi solution must either survive in with_bubi or be weakly dominated by one in with_bubi
+        for nb in &no_bubi.solutions {
+            let covered = with_bubi
+                .solutions
+                .iter()
+                .any(|wb| wb.leave_sec >= nb.leave_sec && wb.arrival_sec <= nb.arrival_sec);
+            assert!(
+                covered,
+                "Enabling Bubi dropped undominated transit departure leave={} arr={}",
+                nb.leave_sec,
+                nb.arrival_sec
             );
         }
     }
